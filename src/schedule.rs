@@ -207,9 +207,10 @@ mod tests {
 
     #[test]
     fn target_dir_is_unstable() {
-        assert!(is_unstable_location(Path::new(
-            r"C:\w\agent-meter\target\debug\agent-meter.exe"
-        )));
+        let built: PathBuf = ["w", "agent-meter", "target", "debug", "agent-meter.exe"]
+            .iter()
+            .collect();
+        assert!(is_unstable_location(&built));
         assert!(is_unstable_location(Path::new(
             "/w/Target/release/agent-meter"
         )));
