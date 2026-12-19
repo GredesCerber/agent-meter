@@ -157,10 +157,52 @@ pub fn apply_keyed(
     Ok(shown)
 }
 
+/// A toast that is shown once per `key` (for events, not levels): nothing is
+/// shown when the key was already recorded. A toast failure leaves the key
+/// unrecorded, so the next run tries again. Returns whether it was shown.
+pub fn apply_once(
+    store: &Store,
+    notifier: &dyn Notifier,
+    key: &str,
+    title: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if store.get_meta(key)?.is_some() {
+        return Ok(false);
+    }
+    if let Err(e) = notifier.notify(title, text) {
+        eprintln!("agent-meter: warning: could not show notification: {e:#}");
+        return Ok(false);
+    }
+    store.set_meta(key, &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn apply_once_shows_an_event_a_single_time() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recorder::default();
+        let at = t("2026-12-19T12:00:00Z");
+        assert!(apply_once(&store, &rec, "alert:x:1", CODEX_TITLE, "hello", at).unwrap());
+        assert!(!apply_once(&store, &rec, "alert:x:1", CODEX_TITLE, "hello", at).unwrap());
+        // Another event has its own key.
+        assert!(apply_once(&store, &rec, "alert:x:2", CODEX_TITLE, "again", at).unwrap());
+        assert_eq!(rec.sent.borrow().len(), 2);
+        // A failed toast is retried.
+        let bad = Recorder {
+            fail: true,
+            ..Default::default()
+        };
+        assert!(!apply_once(&store, &bad, "alert:x:3", CODEX_TITLE, "t", at).unwrap());
+        assert!(store.get_meta("alert:x:3").unwrap().is_none());
+        assert!(apply_once(&store, &rec, "alert:x:3", CODEX_TITLE, "t", at).unwrap());
+    }
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()

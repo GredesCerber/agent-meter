@@ -1,7 +1,6 @@
-//! agent-meter: a local-first monitor for what AI coding agents cost.
+//! agent-meter: live limits and early alerts for AI coding agents.
 //!
-//! Subcommands are wired up here; the collectors, storage and forecast
-//! arrive in later steps (see docs/STATUS.md).
+//! Subcommands are wired up here; see docs/STATUS.md for the plan.
 
 mod agy;
 mod alert;
@@ -9,11 +8,13 @@ mod antigravity;
 mod billing;
 mod claude;
 mod codex;
+mod codex_rpc;
 mod collect;
 mod forecast;
 mod github;
 mod jsonl;
 mod notify;
+mod proc;
 mod schedule;
 mod secret;
 mod status;
@@ -82,6 +83,12 @@ fn selected_sources(requested: &[Source]) -> Vec<Source> {
         .collect()
 }
 
+/// A source the cost guard can switch off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EnableTarget {
+    Claude,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fetch fresh usage from GitHub Actions, Codex and Claude Code into local history
@@ -95,11 +102,11 @@ enum Command {
     },
     /// Print current usage and forecasts; exits non-zero when a threshold is crossed
     Status,
-    /// Write a self-contained HTML report with charts
-    Report {
-        /// Output file
-        #[arg(short, long, default_value = "agent-meter-report.html")]
-        out: PathBuf,
+    /// Switch a source back on after its cost guard stopped it
+    Enable {
+        /// The source to re-enable
+        #[arg(value_enum)]
+        source: EnableTarget,
     },
     /// Run `collect --notify` automatically (Windows Task Scheduler)
     Schedule {
@@ -161,9 +168,18 @@ fn run(cli: Cli) -> Result<u8> {
             Ok(if all_ok { 0 } else { 1 })
         }
         Command::Status => run_status(&open_store()?),
-        Command::Report { .. } => {
-            eprintln!("agent-meter report: not implemented yet (see docs/STATUS.md for the plan)");
-            Ok(1)
+        Command::Enable { source } => {
+            let store = open_store()?;
+            match source {
+                EnableTarget::Claude => {
+                    if claude::enable(&store)? {
+                        println!("Claude Code: re-enabled; the next collect calls /usage again");
+                    } else {
+                        println!("Claude Code was not disabled");
+                    }
+                }
+            }
+            Ok(0)
         }
         Command::Schedule { action } => schedule::run(&action),
         Command::NotifyTest => {
@@ -221,50 +237,77 @@ fn collect_github(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// The official app-server first; the session logs only if it cannot be read.
 fn collect_codex(store: &Store) -> Result<()> {
     let started = Instant::now();
     let now = Utc::now();
     let dir = codex::sessions_dir().context("cannot determine the Codex folder")?;
-    let s = codex::collect(store, &dir, now)?;
-    collect::set_collected(store, codex::SOURCE, now)?;
-    println!(
-        "Collected Codex limits: {} of {} session files read, {} events, {} new snapshots ({} stored) in {:.1}s",
-        s.files_read,
-        s.files_total,
-        s.events,
-        s.rows_stored,
-        store.snapshot_count(codex::SOURCE)?,
-        started.elapsed().as_secs_f64()
-    );
-    if s.files_failed > 0 {
-        eprintln!(
-            "agent-meter: warning: {} Codex session files could not be read",
-            s.files_failed
-        );
+    let app_server = codex_rpc::reader();
+    let reader = app_server
+        .as_ref()
+        .map(|r| r as &dyn codex_rpc::LimitsReader);
+    match codex::collect_preferred(store, reader, &dir, now)? {
+        codex::Collected::Live { new_snapshots } => {
+            collect::set_collected(store, codex::SOURCE, now)?;
+            println!(
+                "Collected Codex limits from the app-server: {new_snapshots} new snapshots ({} stored) in {:.1}s",
+                store.snapshot_count(codex::SOURCE)?,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        codex::Collected::Logs {
+            live_error,
+            summary: s,
+        } => {
+            collect::set_collected(store, codex::SOURCE, now)?;
+            eprintln!(
+                "agent-meter: warning: Codex app-server not read ({live_error}); using the session logs"
+            );
+            println!(
+                "Collected Codex limits from session logs: {} of {} files read, {} events, {} new snapshots ({} stored) in {:.1}s",
+                s.files_read,
+                s.files_total,
+                s.events,
+                s.rows_stored,
+                store.snapshot_count(codex::SOURCE)?,
+                started.elapsed().as_secs_f64()
+            );
+            if s.files_failed > 0 {
+                eprintln!(
+                    "agent-meter: warning: {} Codex session files could not be read",
+                    s.files_failed
+                );
+            }
+        }
     }
     Ok(())
 }
 
+/// `claude -p /usage`: no model call, so no tokens (guarded on every run).
 fn collect_claude(store: &Store) -> Result<()> {
+    let started = Instant::now();
     let now = Utc::now();
-    let path = claude::limits_path().context("cannot determine the home directory")?;
-    match claude::collect(store, &path, now)? {
-        claude::Outcome::NoFile => println!("{}", claude::NO_DATA),
-        claude::Outcome::Collected(s) => {
+    let Some(runner) = claude::runner() else {
+        println!("Claude Code: CLI not found (set AGENT_METER_CLAUDE_PATH), skipped");
+        return Ok(());
+    };
+    match claude::collect(store, &runner, notify::platform().as_ref(), now, &Local)? {
+        claude::Outcome::Skipped(reason) => {
+            println!("Claude Code: disabled ({reason}); re-enable with `agent-meter enable claude`")
+        }
+        claude::Outcome::Disabled(reason) => {
+            eprintln!("agent-meter: warning: {}", claude::disabled_text(&reason))
+        }
+        claude::Outcome::Collected {
+            windows,
+            new_snapshots,
+        } => {
             collect::set_collected(store, claude::SOURCE, now)?;
             println!(
-                "Collected Claude Code limits: {} events, {} new snapshots ({} stored)",
-                s.events,
-                s.rows_stored,
-                store.snapshot_count(claude::SOURCE)?
+                "Collected Claude Code limits: {windows} windows, {new_snapshots} new snapshots ({} stored) in {:.1}s",
+                store.snapshot_count(claude::SOURCE)?,
+                started.elapsed().as_secs_f64()
             );
-            if s.malformed > 0 {
-                eprintln!(
-                    "agent-meter: warning: {} malformed lines skipped in {}",
-                    s.malformed,
-                    path.display()
-                );
-            }
         }
     }
     Ok(())
@@ -415,7 +458,7 @@ where
         code = code.max(forecast::level_code(claude::level(c, data.now)));
         any_data = true;
     } else if any_data {
-        // Not an error and not a threshold: the tap simply is not set up.
+        // Not an error and not a threshold: nothing collected yet.
         sections.push(format!("{}\n", claude::NO_DATA));
     }
     if !any_data {
@@ -465,6 +508,14 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
             data.now,
         ) {
             eprintln!("agent-meter: error: codex alert: {e:#}");
+        }
+        // Free resets that are about to expire: once per credit (keyed by expiry).
+        for (key, text) in codex::expiring_credits(c, data.now, &Local) {
+            if let Err(e) =
+                alert::apply_once(store, notifier, &key, alert::CODEX_TITLE, &text, data.now)
+            {
+                eprintln!("agent-meter: error: codex credit alert: {e:#}");
+            }
         }
     }
     if sources.contains(&Source::Antigravity)
@@ -570,6 +621,8 @@ mod tests {
 
     fn codex_data(weekly: f64) -> codex::CodexData {
         codex::CodexData {
+            from_logs: false,
+            credits: Default::default(),
             plan: Some("plus".into()),
             reached: None,
             last_seen: Some("2026-12-19T17:00:00Z".parse().unwrap()),
@@ -668,11 +721,11 @@ mod tests {
     fn claude_section_in_status() {
         let mut data = empty_data("2026-12-19T18:00:00Z");
         data.codex = Some(codex_data(10.0));
-        // No tap: a neutral line, the exit code is unchanged.
+        // Nothing collected for Claude: a neutral line, the exit code is unchanged.
         let (text, code) = render_status(&data, &Utc);
         assert_eq!(code, 0);
         assert!(text.ends_with(&format!("{}\n", claude::NO_DATA)), "{text}");
-        // Only the missing tap: still "no data yet" overall.
+        // Only the missing Claude data: still "no data yet" overall.
         assert_eq!(
             render_status(&empty_data("2026-12-19T18:00:00Z"), &Utc).1,
             1
@@ -684,14 +737,14 @@ mod tests {
                 window: "7d".into(),
                 used_pct: seven,
                 resets_at: Some("2026-12-24T07:00:00Z".parse().unwrap()),
-                seen: "2026-12-19T17:50:00Z".parse().unwrap(),
             }],
+            disabled: None,
         };
         data.claude = Some(claude_data(40.0));
         let (text, code) = render_status(&data, &Utc);
         assert_eq!(code, 0);
         assert!(
-            text.contains("Claude Code: 7d 40% (resets 2026-12-24 07:00)"),
+            text.contains("Claude Code: week 40% (resets Dec 24 07:00)"),
             "{text}"
         );
         data.claude = Some(claude_data(85.0));
@@ -702,15 +755,37 @@ mod tests {
         let mut only = empty_data("2026-12-19T18:00:00Z");
         only.claude = Some(claude_data(40.0));
         assert_eq!(render_status(&only, &Utc).1, 0);
+
+        // A disabled source is shown (and is not an error or a threshold).
+        let mut off = empty_data("2026-12-19T18:00:00Z");
+        off.claude = Some(claude::ClaudeData {
+            last_seen: None,
+            windows: vec![],
+            disabled: Some(claude::Disabled {
+                reason: "the reply reports a cost of $0.0004".into(),
+                at: "2026-12-19T12:00:00Z".parse().unwrap(),
+            }),
+        });
+        let (text, code) = render_status(&off, &Utc);
+        assert_eq!(code, 0);
+        assert!(
+            text.starts_with("Claude Code: disabled (the reply reports a cost of $0.0004)"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn report_has_default_output() {
-        let cli = Cli::try_parse_from(["agent-meter", "report"]).unwrap();
-        match cli.command {
-            Command::Report { out } => assert_eq!(out, PathBuf::from("agent-meter-report.html")),
-            other => panic!("unexpected command: {other:?}"),
-        }
+    fn enable_takes_a_source_and_report_is_gone() {
+        let cli = Cli::try_parse_from(["agent-meter", "enable", "claude"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Enable {
+                source: EnableTarget::Claude
+            }
+        ));
+        assert!(Cli::try_parse_from(["agent-meter", "enable", "codex"]).is_err());
+        assert!(Cli::try_parse_from(["agent-meter", "enable"]).is_err());
+        assert!(Cli::try_parse_from(["agent-meter", "report"]).is_err());
     }
 }
 
