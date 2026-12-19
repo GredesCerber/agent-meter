@@ -10,7 +10,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 **Goal in one line:** one command collects usage from GitHub, Claude Code and Codex, keeps a history, forecasts exhaustion and raises an alert before a budget is crossed.
 
 **v1 includes**
-- GitHub Actions: estimated minutes this billing month, per repository and per workflow, with the OS multiplier. Only private repositories on GitHub-hosted standard runners count toward the free minutes; public repos and self-hosted runners are shown as free.
+- GitHub Actions: estimated cost this billing cycle, per repository, in dollars and Linux-equivalent minutes. Only private repositories on GitHub-hosted standard runners count toward the free minutes; public repos and self-hosted runners are shown as free.
 - Month-end forecast and the date the budget hits 80% / 100%, from the recent burn rate.
 - Alerts: Windows toast and a non-zero exit code for scripts; thresholds in a config file; the same alert is not repeated.
 - Codex: 5-hour and weekly limit usage from local session logs (threshold alerts, history).
@@ -54,18 +54,32 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 
 ## In progress
-- Step 1 (scaffold) - branch `feat/scaffold`, PR https://github.com/GredesCerber/agent-meter/pull/1 (CI green on Ubuntu and Windows, local tests green), waiting for merge.
+- Step 2 (GitHub estimator, SQLite, forecast, `status`) - branch `feat/github-estimator`, Claude. Live check: the estimate matched the GitHub billing page within a few percent.
+
+## Done recently
+- 2026-12-19 Step 1: scaffold, CI, bilingual README (PR #1).
+
+## Known limits of the GitHub estimator (fix later)
+- Runs are listed by `created >= cycle start`: re-runs in this cycle of runs created earlier are missed; runs still in progress at cycle end are never refetched.
+- Filtered run listings are capped at 1000 results by GitHub; not handled yet (warn when reached).
+- One repo returning an API error aborts the whole collect; should skip and report per repo.
+- Not verified on a real "re-run failed jobs" run that `filter=all` cannot double-count copied jobs.
+- Larger runners are priced as standard; archived repos are still scanned; ~2 s per API call (a full collect takes minutes) - investigate before scheduling.
+- Whether a Free account is blocked or charged at 100% depends on the account's spending limit; not checked.
 
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
 - 2026-12-19 - Alerts: a Windows toast is enough (user).
 - 2026-12-19 - Antigravity quota % via its local language server, approved by the user: the session token is read from the running process on each `collect`, held in memory only (a redacting wrapper type, never logged, printed or stored), sent only to 127.0.0.1 and only to a port owned by that same process; off by default, enabled in config. Antigravity writes no quota to disk, so there is no token-free way.
+- 2026-12-19 - GitHub's Free plan now counts included Actions compute in money ($12 per cycle; Linux $0.006, Windows $0.010, macOS $0.062 per minute, each job rounded up to a whole minute; docs.github.com). agent-meter computes dollars and shows Linux-equivalent minutes ($12 = 2000 min); the old x2/x10 multipliers are gone.
+- 2026-12-19 - The forecast shows its pace (last 7 days and month to date) and runs from the day of the last collect; data older than 24 h is flagged STALE.
+- 2026-12-19 - Exit codes: 0 ok, 1 error or no data, 2 warning (>= 80% used or projected >= 100%), 3 budget used up.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Merge the scaffold PR once CI is green.
-2. Step 2: GitHub estimator + SQLite + forecast + `status`.
+1. Merge the step 2 PR once CI is green.
+2. Step 3: scheduled `collect --notify` + Windows toast with dedup (registering the task needs the user's "да").
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.

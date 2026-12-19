@@ -8,7 +8,7 @@ A local-first monitor for what AI coding agents cost: GitHub Actions minutes acr
 - On this laptop run cargo from PowerShell, not Git Bash (Git Bash's `link` shadows the MSVC linker).
 
 ## Layout
-- `src/` - the `agent-meter` binary.
+- `src/` - the `agent-meter` binary: `github` (REST client, token), `billing` (prices, rounding), `store` (SQLite), `collect`, `forecast`, `status`, `secret` (redacting token wrapper).
 - `tests/fixtures/` - made-up sample data for parser tests.
 - `docs/STATUS.md` - current state, plan, decisions.
 
@@ -16,7 +16,7 @@ A local-first monitor for what AI coding agents cost: GitHub Actions minutes acr
 - Code, commits, issues and PRs in English. Conventional Commits.
 - README in two languages: `README.md` (English) and `README.ru.md` (Russian), kept in sync.
 - The repository is public: never commit tokens, real usage snapshots, private repository names, local paths or personal data. Test fixtures use made-up data.
-- Work on a branch, merge through a PR.
+- Work on a branch, merge through a PR. The agent squash-merges its own PRs once CI is green (user, 2026-12-19).
 
 ## Approval in this project
 - Changing the GitHub token scopes (`gh auth refresh -s user`), registering scheduled tasks on the laptop, and editing the agent setup (`agent-config`, statusline, hooks) need the user's explicit "да". The agent setup belongs to the `agent-config` project.

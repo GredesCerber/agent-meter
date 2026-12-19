@@ -13,7 +13,7 @@ AI coding agents are cheap until they aren't. They push branches that start CI r
 
 | Source | What | Where the data comes from |
 |---|---|---|
-| GitHub Actions | Billable minutes this month, per repository and workflow, with OS multipliers | GitHub REST API (job timings, or the billing API with a "Plan: read" token) |
+| GitHub Actions | Cost this billing cycle per repository, in dollars and Linux-equivalent minutes | GitHub REST API (job timings, or the billing API with a "Plan: read" token) |
 | Claude Code | 5-hour and 7-day limit usage | Snapshots written by your statusline command |
 | Codex | 5-hour and weekly limit usage | Codex session logs |
 | Google Antigravity | Daily activity (conversations, agent steps) | Antigravity's local conversation index |
