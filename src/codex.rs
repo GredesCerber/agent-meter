@@ -420,7 +420,7 @@ pub fn cycle_start(d: &CodexData, today: chrono::NaiveDate) -> chrono::NaiveDate
         .map_or(today, |r| (r - Duration::days(7)).date_naive())
 }
 
-fn when<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
+pub fn when<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
 where
     Tz::Offset: Display,
 {

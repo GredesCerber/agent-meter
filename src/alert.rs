@@ -14,6 +14,8 @@ pub const STATE_KEY: &str = "alert:github";
 pub const TITLE: &str = "agent-meter: GitHub Actions";
 pub const CODEX_STATE_KEY: &str = "alert:codex";
 pub const CODEX_TITLE: &str = "agent-meter: Codex";
+pub const ANTIGRAVITY_STATE_KEY: &str = "alert:antigravity";
+pub const ANTIGRAVITY_TITLE: &str = "agent-meter: Antigravity";
 /// How long an unchanged Warning/Critical level stays quiet.
 const REMINDER_AFTER: Duration = Duration::hours(24);
 

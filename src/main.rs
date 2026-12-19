@@ -3,6 +3,7 @@
 //! Subcommands are wired up here; the collectors, storage and forecast
 //! arrive in later steps (see docs/STATUS.md).
 
+mod agy;
 mod alert;
 mod antigravity;
 mod billing;
@@ -234,7 +235,24 @@ fn collect_codex(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Activity (local database) and quota (official CLI), independently: one
+/// failing does not drop the other. Both are reported; any failure is an error.
 fn collect_antigravity(store: &Store) -> Result<()> {
+    let activity = collect_antigravity_activity(store);
+    if let Err(e) = &activity {
+        eprintln!("agent-meter: error: antigravity activity: {e:#}");
+    }
+    let quota = collect_antigravity_quota(store);
+    if let Err(e) = &quota {
+        eprintln!("agent-meter: error: antigravity quota: {e:#}");
+    }
+    if activity.is_err() || quota.is_err() {
+        anyhow::bail!("Antigravity collect incomplete");
+    }
+    Ok(())
+}
+
+fn collect_antigravity_activity(store: &Store) -> Result<()> {
     let now = Utc::now();
     let db = antigravity::db_path().context("cannot determine the home directory")?;
     match antigravity::collect(store, &db, now, &Local)? {
@@ -251,6 +269,25 @@ fn collect_antigravity(store: &Store) -> Result<()> {
                 "Collected Antigravity activity: {conversations} conversations, {days} active days"
             );
         }
+    }
+    Ok(())
+}
+
+fn collect_antigravity_quota(store: &Store) -> Result<()> {
+    let started = Instant::now();
+    let agy = agy::runner();
+    let runner = agy.as_ref().map(|a| a as &dyn agy::UsageRunner);
+    match agy::collect_quota(store, runner, Utc::now())? {
+        agy::QuotaOutcome::NotAvailable => {
+            println!("Antigravity quota: CLI not installed, skipped");
+        }
+        agy::QuotaOutcome::Collected {
+            buckets,
+            new_snapshots,
+        } => println!(
+            "Collected Antigravity quota: {buckets} limits, {new_snapshots} new snapshots in {:.1}s",
+            started.elapsed().as_secs_f64()
+        ),
     }
     Ok(())
 }
@@ -332,8 +369,9 @@ where
         sections.push("Codex: no rate-limit data found in the session logs\n".to_string());
     }
     if let Some(a) = &data.antigravity {
-        sections.push(antigravity::render(a));
-        any_data |= a.state == antigravity::State::Ok;
+        sections.push(antigravity::render(a, data.now, tz));
+        code = code.max(forecast::level_code(antigravity::level(a, data.now)));
+        any_data |= a.has_data();
     }
     if !any_data {
         return (
@@ -382,6 +420,23 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
             data.now,
         ) {
             eprintln!("agent-meter: error: codex alert: {e:#}");
+        }
+    }
+    if sources.contains(&Source::Antigravity)
+        && let Some(q) = data.antigravity.as_ref().and_then(|a| a.quota.as_ref())
+    {
+        let today = data.now.with_timezone(&Local).date_naive();
+        if let Err(e) = alert::apply_keyed(
+            store,
+            notifier,
+            alert::ANTIGRAVITY_STATE_KEY,
+            alert::ANTIGRAVITY_TITLE,
+            agy::level(q, data.now),
+            &|level| agy::alert_body(q, level, data.now, &Local),
+            agy::cycle_start(q, data.now, today),
+            data.now,
+        ) {
+            eprintln!("agent-meter: error: antigravity alert: {e:#}");
         }
     }
 }
@@ -469,6 +524,7 @@ mod tests {
             state: antigravity::State::NotInstalled,
             today: "2026-12-19".parse().unwrap(),
             days: vec![],
+            quota: None,
         });
         assert_eq!(render_status(&data, &Utc).1, 1);
     }
@@ -496,6 +552,7 @@ mod tests {
             state: antigravity::State::Ok,
             today: "2026-12-19".parse().unwrap(),
             days: vec![("2026-12-19".parse().unwrap(), 2, 14)],
+            quota: None,
         });
         let (text, code) = render_status(&data, &Utc);
         assert_eq!(code, 0);
@@ -505,6 +562,38 @@ mod tests {
             text.find("Antigravity: today 2 conversations").unwrap(),
         );
         assert!(g < c && c < a, "{text}");
+    }
+
+    #[test]
+    fn antigravity_quota_sets_the_exit_code() {
+        let quota = |used: f64| agy::QuotaData {
+            state: agy::QuotaState::Ok,
+            checked: Some("2026-12-19T17:50:00Z".parse().unwrap()),
+            buckets: vec![agy::BucketState {
+                id: "gemini-weekly".into(),
+                group: "Gemini Models".into(),
+                label: "weekly".into(),
+                used_pct: used,
+                resets_at: Some("2026-12-21T21:09:00Z".parse().unwrap()),
+            }],
+        };
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.antigravity = Some(antigravity::AntigravityData {
+            state: antigravity::State::NotInstalled,
+            today: "2026-12-19".parse().unwrap(),
+            days: vec![],
+            quota: Some(quota(24.0)),
+        });
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Antigravity quota: Gemini Models weekly 24% used"),
+            "{text}"
+        );
+        data.antigravity.as_mut().unwrap().quota = Some(quota(85.0));
+        assert_eq!(render_status(&data, &Utc).1, 2);
+        data.antigravity.as_mut().unwrap().quota = Some(quota(100.0));
+        assert_eq!(render_status(&data, &Utc).1, 3);
     }
 
     #[test]
