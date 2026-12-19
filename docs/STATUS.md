@@ -51,16 +51,16 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 **Open questions**
 - Exact mode: create a fine-grained token with "Plan: read" later, or stay on the estimate?
-- Antigravity quota %: only the running Antigravity language server knows it; reading it means taking a session token from that process. Allowed, or activity only?
-- Local build: the MSVC C++ build tools are missing (only Build Tools 2026 without the C++ workload) and the GNU toolchain lacks `dlltool`; CI builds fine meanwhile.
+
 
 ## In progress
-- Step 1 (scaffold) - branch `feat/scaffold`, PR https://github.com/GredesCerber/agent-meter/pull/1 (draft, CI running), Claude.
+- Step 1 (scaffold) - branch `feat/scaffold`, PR https://github.com/GredesCerber/agent-meter/pull/1 (CI green on Ubuntu and Windows, local tests green), waiting for merge.
 
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
 - 2026-12-19 - Alerts: a Windows toast is enough (user).
+- 2026-12-19 - Antigravity quota % via its local language server, approved by the user: the session token is read from the running process on each `collect`, held in memory only (a redacting wrapper type, never logged, printed or stored), sent only to 127.0.0.1 and only to a port owned by that same process; off by default, enabled in config. Antigravity writes no quota to disk, so there is no token-free way.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
