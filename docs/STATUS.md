@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-20 Token totals (today / 7 days, model shares) for Claude Code (transcripts, deduped by message id) and Codex (session logs: input - cached + output), sources `claude-tokens` / `codex-tokens`; cache reads stored but not in the headline.
 - 2026-12-20 Narrowed to live limits and alerts: Claude Code via `claude -p /usage` (no session persistence, no tools/MCP, haiku, cost guard that disables the source if it ever reaches the model), Codex via the official app-server `account/rateLimits/read` (session logs as fallback) incl. free reset credits, `report` removed.
 - 2026-12-20 Step 5: Claude Code limits from `~/.agent-meter/claude-limits.jsonl`, written by the user's statusline tap (made by the agent-config session, agent-config commit 74a7e7b); shared JSONL cursor code in `src/jsonl.rs`; the file format is documented in the README as a public contract.
 - 2026-12-20 Step 4b: Antigravity quota from the official `agy usage --json` (snapshots, status line, alerts at 80%/100%). Antigravity CLI 1.6.1 installed by its official script (reviewed before running) to `%LOCALAPPDATA%\agy\bin`; it shares the desktop app's Google sign-in. One `agy usage` call takes 7-60 s.
@@ -96,9 +97,8 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Token totals (today / 7 days) for Claude Code (from `~/.claude/projects/*.jsonl`) and Codex (session logs), one line each in `status` - user asked 2026-12-20.
-2. Ask the agent-config session to remove the now-unused statusline tap.
-3. README screenshots on demo data, release v0.1.0 with a Windows binary.
+1. Ask the agent-config session to remove the now-unused statusline tap.
+2. README screenshots on demo data, release v0.1.0 with a Windows binary.
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.

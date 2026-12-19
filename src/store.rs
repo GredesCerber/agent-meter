@@ -63,6 +63,24 @@ CREATE TABLE IF NOT EXISTS activity (
     steps         INTEGER NOT NULL,
     PRIMARY KEY (source, day)
 );
+CREATE TABLE IF NOT EXISTS token_usage (
+    source      TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    input       INTEGER NOT NULL,
+    output      INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL,
+    cache_read  INTEGER NOT NULL,
+    PRIMARY KEY (source, day, model)
+);
+CREATE TABLE IF NOT EXISTS token_seen (
+    key INTEGER PRIMARY KEY,
+    day TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_files (
+    key   TEXT PRIMARY KEY,
+    model TEXT NOT NULL
+);
 ";
 
 /// How far a log file has been read (`mtime` in milliseconds).
@@ -420,6 +438,99 @@ impl Store {
             out.push((d.parse::<NaiveDate>().context("bad day in activity")?, c, s));
         }
         Ok(out)
+    }
+
+    /// Add to the totals of (source, day, model). Call inside the transaction
+    /// that advances the file cursor, so a crash cannot count twice.
+    pub fn add_tokens(
+        &self,
+        source: &str,
+        day: &str,
+        model: &str,
+        c: &crate::tokens::Counts,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO token_usage (source, day, model, input, output, cache_write, cache_read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(source, day, model) DO UPDATE SET
+               input = input + excluded.input, output = output + excluded.output,
+               cache_write = cache_write + excluded.cache_write,
+               cache_read = cache_read + excluded.cache_read",
+            params![
+                source,
+                day,
+                model,
+                c.input as i64,
+                c.output as i64,
+                c.cache_write as i64,
+                c.cache_read as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Totals per model for days in `[from, to]` (RFC 3339 dates).
+    pub fn token_totals(
+        &self,
+        source: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, crate::tokens::Counts)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT model, SUM(input), SUM(output), SUM(cache_write), SUM(cache_read)
+             FROM token_usage WHERE source = ?1 AND day >= ?2 AND day <= ?3
+             GROUP BY model ORDER BY model",
+        )?;
+        let rows = stmt.query_map(params![source, from, to], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                crate::tokens::Counts {
+                    input: r.get::<_, i64>(1)?.max(0) as u64,
+                    output: r.get::<_, i64>(2)?.max(0) as u64,
+                    cache_write: r.get::<_, i64>(3)?.max(0) as u64,
+                    cache_read: r.get::<_, i64>(4)?.max(0) as u64,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remember a usage record by its hashed key. Returns false when it was
+    /// already counted (the same message written on several lines or files).
+    pub fn claim_token_record(&self, key: i64, day: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO token_seen (key, day) VALUES (?1, ?2)")?
+            .execute(params![key, day])?;
+        Ok(n > 0)
+    }
+
+    /// The model of the latest `turn_context` seen in a file (Codex).
+    pub fn token_model(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT model FROM token_files WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_token_model(&self, key: &str, model: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO token_files (key, model) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET model = excluded.model",
+            params![key, model],
+        )?;
+        Ok(())
+    }
+
+    /// Drop token rows and de-duplication keys for days before `cutoff`.
+    pub fn prune_tokens(&self, cutoff: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM token_usage WHERE day < ?1", [cutoff])?;
+        self.conn
+            .execute("DELETE FROM token_seen WHERE day < ?1", [cutoff])?;
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {

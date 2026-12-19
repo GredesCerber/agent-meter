@@ -19,6 +19,7 @@ mod schedule;
 mod secret;
 mod status;
 mod store;
+mod tokens;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -55,14 +56,20 @@ enum Source {
     Codex,
     Antigravity,
     Claude,
+    /// Token totals from the local Claude Code transcripts (free)
+    ClaudeTokens,
+    /// Token totals from the local Codex session logs (free)
+    CodexTokens,
 }
 
 impl Source {
-    const ALL: [Source; 4] = [
+    const ALL: [Source; 6] = [
         Source::Github,
         Source::Codex,
         Source::Antigravity,
         Source::Claude,
+        Source::ClaudeTokens,
+        Source::CodexTokens,
     ];
 
     fn name(self) -> &'static str {
@@ -71,6 +78,8 @@ impl Source {
             Source::Codex => "codex",
             Source::Antigravity => "antigravity",
             Source::Claude => "claude",
+            Source::ClaudeTokens => "claude-tokens",
+            Source::CodexTokens => "codex-tokens",
         }
     }
 }
@@ -199,6 +208,8 @@ fn run_collect(store: &Store, sources: &[Source]) -> bool {
             Source::Codex => collect_codex(store),
             Source::Antigravity => collect_antigravity(store),
             Source::Claude => collect_claude(store),
+            Source::ClaudeTokens => collect_tokens(store, tokens::CLAUDE),
+            Source::CodexTokens => collect_tokens(store, tokens::CODEX),
         };
         if let Err(e) = result {
             all_ok = false;
@@ -313,6 +324,46 @@ fn collect_claude(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Token totals from local logs. A problem is a warning only: tokens never
+/// make collect fail or raise alerts.
+fn collect_tokens(store: &Store, source: &str) -> Result<()> {
+    let started = Instant::now();
+    let (label, dir) = if source == tokens::CLAUDE {
+        ("Claude Code", tokens::claude_dir())
+    } else {
+        ("Codex", codex::sessions_dir())
+    };
+    let Some(dir) = dir else {
+        eprintln!("agent-meter: warning: {label} tokens: cannot determine the folder");
+        return Ok(());
+    };
+    let result = if source == tokens::CLAUDE {
+        tokens::collect_claude(store, &dir, Utc::now(), &Local)
+    } else {
+        tokens::collect_codex(store, &dir, Utc::now(), &Local)
+    };
+    match result {
+        Ok(s) => {
+            println!(
+                "Collected {label} tokens: {} of {} files read, {} new records, {} duplicates skipped in {:.1}s",
+                s.files_read,
+                s.files_total,
+                s.records,
+                s.duplicates,
+                started.elapsed().as_secs_f64()
+            );
+            if s.files_failed > 0 {
+                eprintln!(
+                    "agent-meter: warning: {} {label} files could not be read",
+                    s.files_failed
+                );
+            }
+        }
+        Err(e) => eprintln!("agent-meter: warning: {label} tokens: {e:#}"),
+    }
+    Ok(())
+}
+
 /// Activity (local database) and quota (official CLI), independently: one
 /// failing does not drop the other. Both are reported; any failure is an error.
 fn collect_antigravity(store: &Store) -> Result<()> {
@@ -384,12 +435,15 @@ struct StatusData {
     codex_collected: bool,
     antigravity: Option<antigravity::AntigravityData>,
     claude: Option<claude::ClaudeData>,
+    claude_tokens: Option<tokens::Totals>,
+    codex_tokens: Option<tokens::Totals>,
 }
 
 impl StatusData {
     fn load(store: &Store) -> Result<Self> {
         let now = Utc::now();
         let (cycle_start, cycle_end) = billing::cycle_for(now.date_naive());
+        let today = now.with_timezone(&Local).date_naive();
         Ok(Self {
             now,
             cycle_start,
@@ -403,6 +457,9 @@ impl StatusData {
             codex_collected: collect::get_collected(store, codex::SOURCE)?.is_some(),
             antigravity: antigravity::load(store, now.with_timezone(&Local).date_naive())?,
             claude: claude::load(store)?,
+            // A token problem must not hide the limits: it just shows no line.
+            claude_tokens: tokens::load(store, tokens::CLAUDE, today).unwrap_or(None),
+            codex_tokens: tokens::load(store, tokens::CODEX, today).unwrap_or(None),
         })
     }
 
@@ -441,12 +498,29 @@ where
         code = code.max(c);
         any_data = true;
     }
+    // Token lines go right under their source's limit text and never touch
+    // `code` or `any_data`.
+    let codex_tokens = data
+        .codex_tokens
+        .as_ref()
+        .map(|t| tokens::render_line("Codex", t, false));
+    let claude_tokens = data
+        .claude_tokens
+        .as_ref()
+        .map(|t| tokens::render_line("Claude Code", t, true));
+    let mut token_only: Vec<String> = Vec::new();
     if let Some(c) = &data.codex {
-        sections.push(codex::render(c, data.now, tz));
+        let mut text = codex::render(c, data.now, tz);
+        text.push_str(codex_tokens.as_deref().unwrap_or(""));
+        sections.push(text);
         code = code.max(forecast::level_code(codex::level(c, data.now)));
         any_data = true;
     } else if data.codex_collected {
-        sections.push("Codex: no rate-limit data found in the session logs\n".to_string());
+        let mut text = "Codex: no rate-limit data found in the session logs\n".to_string();
+        text.push_str(codex_tokens.as_deref().unwrap_or(""));
+        sections.push(text);
+    } else {
+        token_only.extend(codex_tokens.clone());
     }
     if let Some(a) = &data.antigravity {
         sections.push(antigravity::render(a, data.now, tz));
@@ -454,18 +528,31 @@ where
         any_data |= a.has_data();
     }
     if let Some(c) = &data.claude {
-        sections.push(claude::render(c, data.now, tz));
+        let mut text = claude::render(c, data.now, tz);
+        text.push_str(claude_tokens.as_deref().unwrap_or(""));
+        sections.push(text);
         code = code.max(forecast::level_code(claude::level(c, data.now)));
         any_data = true;
     } else if any_data {
         // Not an error and not a threshold: nothing collected yet.
-        sections.push(format!("{}\n", claude::NO_DATA));
+        let mut text = format!("{}\n", claude::NO_DATA);
+        text.push_str(claude_tokens.as_deref().unwrap_or(""));
+        sections.push(text);
+    } else {
+        token_only.extend(claude_tokens.clone());
     }
     if !any_data {
+        // Only token totals (or nothing): the exit code stays "no limit data".
+        if !token_only.is_empty() {
+            return (token_only.concat(), 1);
+        }
         return (
             "No data yet: run `agent-meter collect` first.\n".to_string(),
             1,
         );
+    }
+    if !token_only.is_empty() {
+        sections.push(token_only.concat());
     }
     (sections.join("\n"), code)
 }
@@ -616,6 +703,8 @@ mod tests {
             codex_collected: false,
             antigravity: None,
             claude: None,
+            claude_tokens: None,
+            codex_tokens: None,
         }
     }
 
@@ -772,6 +861,61 @@ mod tests {
             text.starts_with("Claude Code: disabled (the reply reports a cost of $0.0004)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn token_lines_sit_under_their_source_and_do_not_change_the_exit_code() {
+        let totals = |today, week| tokens::Totals {
+            today,
+            week,
+            models: vec![("opus".into(), week)],
+        };
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.codex = Some(codex_data(10.0));
+        data.codex_tokens = Some(totals(400_000, 3_100_000));
+        data.claude_tokens = Some(totals(1_200_000, 9_800_000));
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        let codex_line = "Codex tokens: today 400k · 7 days 3.1M\n";
+        assert!(text.contains(codex_line), "{text}");
+        assert!(text.contains("Codex (plan: plus)"), "{text}");
+        assert!(
+            text.find("Codex (plan").unwrap() < text.find(codex_line).unwrap(),
+            "{text}"
+        );
+        // Claude has no limit data: its token line follows the neutral line.
+        assert!(
+            text.ends_with(&format!(
+                "{}\nClaude Code tokens: today 1.2M · 7 days 9.8M (opus 100%)\n",
+                claude::NO_DATA
+            )),
+            "{text}"
+        );
+        // Tokens alone are not limit data: still exit 1, but the lines are shown.
+        let mut only = empty_data("2026-12-19T18:00:00Z");
+        only.claude_tokens = Some(totals(5, 10));
+        let (text, code) = render_status(&only, &Utc);
+        assert_eq!(code, 1);
+        assert!(text.starts_with("Claude Code tokens:"), "{text}");
+        // Without totals the line is omitted.
+        data.codex_tokens = None;
+        assert!(!render_status(&data, &Utc).0.contains("Codex tokens"));
+    }
+
+    #[test]
+    fn token_sources_are_selectable_and_separate_from_limits() {
+        let cli =
+            Cli::try_parse_from(["agent-meter", "collect", "--source", "claude-tokens"]).unwrap();
+        let Command::Collect { source, .. } = cli.command else {
+            panic!("not collect");
+        };
+        assert_eq!(selected_sources(&source), vec![Source::ClaudeTokens]);
+        let cli =
+            Cli::try_parse_from(["agent-meter", "collect", "--source", "codex-tokens"]).unwrap();
+        let Command::Collect { source, .. } = cli.command else {
+            panic!("not collect");
+        };
+        assert_eq!(selected_sources(&source), vec![Source::CodexTokens]);
     }
 
     #[test]
