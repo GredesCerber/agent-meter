@@ -3,10 +3,13 @@
 //! Subcommands are wired up here; the collectors, storage and forecast
 //! arrive in later steps (see docs/STATUS.md).
 
+mod alert;
 mod billing;
 mod collect;
 mod forecast;
 mod github;
+mod notify;
+mod schedule;
 mod secret;
 mod status;
 mod store;
@@ -17,6 +20,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use clap::builder::RangedU64ValueParser;
 use clap::{Parser, Subcommand};
 
 use crate::billing::Prices;
@@ -30,7 +34,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// SQLite database file. Defaults to $AGENT_METER_DB, then the per-user data dir.
+    /// SQLite database file. Defaults to $AGENT_METER_DB, then ~/.agent-meter/agent-meter.db.
     #[arg(long, global = true, value_name = "FILE")]
     db: Option<PathBuf>,
 
@@ -54,6 +58,37 @@ enum Command {
         #[arg(short, long, default_value = "agent-meter-report.html")]
         out: PathBuf,
     },
+    /// Run `collect --notify` automatically (Windows Task Scheduler)
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// Show a sample notification, to check that toasts work
+    #[command(hide = true)]
+    NotifyTest,
+}
+
+#[derive(Debug, Subcommand)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum ScheduleAction {
+    /// Register the scheduled task
+    Install {
+        /// Minutes between runs
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            default_value_t = schedule::DEFAULT_EVERY,
+            value_parser = RangedU64ValueParser::<u32>::new().range(u64::from(schedule::MIN_EVERY)..=1439)
+        )]
+        every: u32,
+        /// Print the schtasks command instead of running it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete the scheduled task
+    Remove,
+    /// Show the scheduled task
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -74,16 +109,22 @@ fn run(cli: Cli) -> Result<u8> {
     };
     match cli.command {
         Command::Collect { notify } => {
+            let store = open_store()?;
+            run_collect(&store)?;
             if notify {
-                println!("notifications arrive in step 3");
+                run_alerts(&store, notify::platform().as_ref())?;
             }
-            run_collect(&open_store()?)?;
             Ok(0)
         }
         Command::Status => run_status(&open_store()?),
         Command::Report { .. } => {
             eprintln!("agent-meter report: not implemented yet (see docs/STATUS.md for the plan)");
             Ok(1)
+        }
+        Command::Schedule { action } => schedule::run(&action),
+        Command::NotifyTest => {
+            notify::platform().notify(alert::TITLE, "Test notification: toasts work.")?;
+            Ok(0)
         }
     }
 }
@@ -105,29 +146,82 @@ fn run_collect(store: &Store) -> Result<()> {
         client.calls(),
         started.elapsed().as_secs_f64()
     );
+    if !summary.failed.is_empty() {
+        eprintln!(
+            "agent-meter: warning: {} repos failed and were skipped:",
+            summary.failed.len()
+        );
+        for (repo, err) in &summary.failed {
+            eprintln!("  {repo}: {err}");
+        }
+    }
     Ok(())
 }
 
+/// Everything `status` and the alerts need, read from the store.
+struct StatusData {
+    now: DateTime<Utc>,
+    cycle_start: chrono::NaiveDate,
+    cycle_end: chrono::NaiveDate,
+    repo_costs: Vec<(String, f64)>,
+    daily: Vec<(chrono::NaiveDate, f64)>,
+    public_repos: i64,
+    private_repos: i64,
+    collected_at: Option<DateTime<Utc>>,
+}
+
+impl StatusData {
+    fn load(store: &Store) -> Result<Self> {
+        let now = Utc::now();
+        let (cycle_start, cycle_end) = billing::cycle_for(now.date_naive());
+        Ok(Self {
+            now,
+            cycle_start,
+            cycle_end,
+            repo_costs: store.repo_costs(cycle_start, cycle_end)?,
+            daily: store.daily_costs(cycle_start, cycle_end)?,
+            public_repos: store.repo_count(false)?,
+            private_repos: store.repo_count(true)?,
+            collected_at: store
+                .get_meta(collect::COLLECTED_AT_KEY)?
+                .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+        })
+    }
+
+    fn input(&self) -> status::StatusInput<'_> {
+        status::StatusInput {
+            now: self.now,
+            cycle_start: self.cycle_start,
+            cycle_end: self.cycle_end,
+            repo_costs: &self.repo_costs,
+            daily: &self.daily,
+            public_repos: self.public_repos,
+            private_repos: self.private_repos,
+            collected_at: self.collected_at,
+        }
+    }
+}
+
 fn run_status(store: &Store) -> Result<u8> {
-    let now = Utc::now();
-    let (start, end) = billing::cycle_for(now.date_naive());
-    let collected_at = store
-        .get_meta(collect::COLLECTED_AT_KEY)?
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
-    let repo_costs = store.repo_costs(start, end)?;
-    let daily = store.daily_costs(start, end)?;
-    let (text, code) = status::render(&status::StatusInput {
-        now,
-        cycle_start: start,
-        cycle_end: end,
-        repo_costs: &repo_costs,
-        daily: &daily,
-        public_repos: store.repo_count(false)?,
-        private_repos: store.repo_count(true)?,
-        collected_at,
-    });
+    let data = StatusData::load(store)?;
+    let (text, code) = status::render(&data.input());
     print!("{text}");
     Ok(code)
+}
+
+fn run_alerts(store: &Store, notifier: &dyn notify::Notifier) -> Result<()> {
+    let data = StatusData::load(store)?;
+    if let Some(eval) = status::evaluate(&data.input()) {
+        alert::apply(
+            store,
+            notifier,
+            eval.level,
+            &eval.forecast,
+            data.cycle_start,
+            data.now,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -153,5 +247,27 @@ mod tests {
             Command::Report { out } => assert_eq!(out, PathBuf::from("agent-meter-report.html")),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_cli_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_install_defaults_and_minimum() {
+        let cli = Cli::try_parse_from(["agent-meter", "schedule", "install"]).unwrap();
+        match cli.command {
+            Command::Schedule {
+                action: ScheduleAction::Install { every, dry_run },
+            } => assert_eq!((every, dry_run), (60, false)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["agent-meter", "schedule", "install", "--every", "5"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agent-meter", "schedule", "install", "--every", "15"]).is_ok()
+        );
     }
 }

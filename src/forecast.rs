@@ -105,14 +105,33 @@ pub fn forecast(input: &Input<'_>) -> Forecast {
     }
 }
 
+/// How worried the user should be about a forecast.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Ok,
+    Warning,
+    Critical,
+}
+
+pub fn level(f: &Forecast) -> Level {
+    if f.pct >= 100.0 {
+        Level::Critical
+    } else if f.pct >= WARN_PCT || f.projected_pct >= 100.0 {
+        Level::Warning
+    } else {
+        Level::Ok
+    }
+}
+
 /// Process exit code for `status`: 0 ok, 2 warning, 3 critical.
 pub fn exit_code(f: &Forecast) -> u8 {
-    if f.pct >= 100.0 {
-        3
-    } else if f.pct >= WARN_PCT || f.projected_pct >= 100.0 {
-        2
-    } else {
-        0
+    match level(f) {
+        Level::Ok => 0,
+        Level::Warning => 2,
+        Level::Critical => 3,
     }
 }
 

@@ -24,3 +24,6 @@ ureq = { version = "3.6", features = ["json"] }
 lto = true
 codegen-units = 1
 strip = true
+
+[target."cfg(windows)".dependencies]
+tauri-winrt-notification = "0.8"
