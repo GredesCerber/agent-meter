@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-20 Step 5: Claude Code limits from `~/.agent-meter/claude-limits.jsonl`, written by the user's statusline tap (made by the agent-config session, agent-config commit 74a7e7b); shared JSONL cursor code in `src/jsonl.rs`; the file format is documented in the README as a public contract.
 - 2026-12-20 Step 4b: Antigravity quota from the official `agy usage --json` (snapshots, status line, alerts at 80%/100%). Antigravity CLI 1.6.1 installed by its official script (reviewed before running) to `%LOCALAPPDATA%\agy\bin`; it shares the desktop app's Google sign-in. One `agy usage` call takes 7-60 s.
 - 2026-12-20 Step 4a: Codex limits (incremental session-log reading) and Antigravity daily activity (read-only local index), per-source state and alerts, `collect --source` (PR #4). Installed; the hourly task collects all three sources.
 - 2026-12-20 Step 3: `collect --notify` with Windows toasts (once per level per cycle + daily reminder), per-repo error tolerance, `schedule install|remove|status`. Installed on the user's laptop: exe via `cargo install --path . --root ~/.agent-meter`, hourly task `agent-meter`; first scheduled run succeeded and sent the warning alert.
@@ -88,10 +89,12 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-20 - The scheduled task runs `conhost.exe --headless` (no window flashing), only while the user is logged on (toasts need the session), runs on battery, catches up after sleep, 15-minute time limit. The user approved registering it.
 - 2026-12-20 - Research: Antigravity also has an official `agy usage --json` (Antigravity CLI v1.5.22+, docs: antigravity.google/docs/cli/commands/usage) that prints per-model-group quota and reset times; third-party tools moved to it from the local-server/CSRF-token route. Preferred over reading the token if the user agrees.
 - 2026-12-20 - Antigravity quota comes only from `agy usage --json`; agent-meter never reads Antigravity tokens (user's choice). Output: `command.data.groups[].buckets[]` with `id`, `window`, `remaining_fraction`, `reset_time`.
+- 2026-12-20 - Claude limits come from a statusline tap (the only place Claude Code exposes them); the edit lives in agent-config and was approved by the user there.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Step 5: Claude tap (brief for the `agent-config` session) + Claude collector.
+1. Check the first real Claude snapshot: whether `resets_at` is filled, and whether the desktop app renders the statusline at all (if only terminal sessions do, Claude history has gaps).
+2. Step 6: `report` HTML, README screenshots on demo data, release v0.1.0 with a Windows binary.
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.

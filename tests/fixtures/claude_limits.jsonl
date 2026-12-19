@@ -1,0 +1,8 @@
+{"ts":"2026-12-19T09:00:00.000Z","five_hour":{"used_percentage":12.5,"resets_at":1797706800},"seven_day":{"used_percentage":40,"resets_at":"2026-12-24T07:00:00Z"}}
+{"ts":"2026-12-19T09:05:00Z","five_hour":{"used_percentage":12.5,"resets_at":1797706800},"seven_day":{"used_percentage":40,"resets_at":"2026-12-24T07:00:00Z"}}
+{"ts":"2026-12-19T10:00:00Z","five_hour":{"used_percentage":30,"resets_at":null},"seven_day":null}
+this line is not json
+{"five_hour":{"used_percentage":1}}
+
+{"ts":"2026-12-19T11:00:00Z","seven_day":{"used_percentage":41}}
+{"ts":"2026-12-19T11:30:00Z","five_hour":{"resets_at":5}}
