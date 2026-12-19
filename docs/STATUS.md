@@ -55,7 +55,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Local build: the MSVC C++ build tools are missing (only Build Tools 2026 without the C++ workload) and the GNU toolchain lacks `dlltool`; CI builds fine meanwhile.
 
 ## In progress
-- Step 1 (scaffold) - branch `feat/scaffold`, Claude.
+- Step 1 (scaffold) - branch `feat/scaffold`, PR https://github.com/GredesCerber/agent-meter/pull/1 (draft, CI running), Claude.
 
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
