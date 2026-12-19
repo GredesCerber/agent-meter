@@ -3,9 +3,9 @@
 Updated: 2026-12-19, Claude
 
 ## Goal
-Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code and Codex limit usage, forecasts when each budget runs out, and warns early.
+Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code, Codex and Google Antigravity usage, forecasts when each budget runs out, and warns early.
 
-## Plan (reviewed by advisor, waiting for the user's approval)
+## Plan (approved 2026-12-19)
 
 **Goal in one line:** one command collects usage from GitHub, Claude Code and Codex, keeps a history, forecasts exhaustion and raises an alert before a budget is crossed.
 
@@ -15,6 +15,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Alerts: Windows toast and a non-zero exit code for scripts; thresholds in a config file; the same alert is not repeated.
 - Codex: 5-hour and weekly limit usage from local session logs (threshold alerts, history).
 - Claude Code: 5-hour and 7-day limit usage, from snapshots the statusline writes (the "tap").
+- Google Antigravity (added 2026-12-19 at the user's request): activity per day (conversations, agent steps) from its local `conversation_summaries.db`, read-only. Quota percentages are not stored on disk (see Open questions). Gemini CLI: same treatment if it gets installed (not installed now).
 - `agent-meter status` in the terminal and `agent-meter report`, which writes one self-contained HTML file with charts.
 
 **v1 leaves out**
@@ -37,9 +38,9 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 **Steps**
 1. Scaffold: Cargo project, `rust-toolchain.toml`, CI, README.md + README.ru.md skeleton, fixtures with made-up data.
-2. GitHub estimator + SQLite + forecast + `status` with a threshold exit code. Acceptance: the estimate for 1-19 December lands near the 1,412 minutes GitHub shows.
+2. GitHub estimator + SQLite + forecast + `status` with a threshold exit code. Acceptance: the estimate for 1-19 December matches the minutes on the GitHub billing page within a few percent.
 3. Scheduled run on the laptop + Windows toast with dedup.
-4. Codex collector.
+4. Codex collector, then the Antigravity activity collector.
 5. Claude tap (brief for the `agent-config` session) + Claude collector.
 6. `report` HTML, README in both languages with screenshots on demo data, release v0.1.0 with a Windows binary.
 
@@ -50,19 +51,22 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 **Open questions**
 - Exact mode: create a fine-grained token with "Plan: read" later, or stay on the estimate?
-- Alerts: is a Windows toast enough, or also a phone push (ntfy / Telegram)?
+
 
 ## In progress
-- Waiting for the user's approval of the plan.
+- Step 1 (scaffold) - branch `feat/scaffold`, PR https://github.com/GredesCerber/agent-meter/pull/1 (CI green on Ubuntu and Windows, local tests green), waiting for merge.
 
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
+- 2026-12-19 - Alerts: a Windows toast is enough (user).
+- 2026-12-19 - Antigravity quota % via its local language server, approved by the user: the session token is read from the running process on each `collect`, held in memory only (a redacting wrapper type, never logged, printed or stored), sent only to 127.0.0.1 and only to a port owned by that same process; off by default, enabled in config. Antigravity writes no quota to disk, so there is no token-free way.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. The user's approval of the plan.
-2. Step 1 of the plan.
+1. Merge the scaffold PR once CI is green.
+2. Step 2: GitHub estimator + SQLite + forecast + `status`.
 
 ## Gotchas
+- Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.
 - `gh api` in Git Bash: omit the leading slash in the endpoint, or Git Bash rewrites it into a Windows path.
