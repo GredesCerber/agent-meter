@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-20 Step 4b: Antigravity quota from the official `agy usage --json` (snapshots, status line, alerts at 80%/100%). Antigravity CLI 1.6.1 installed by its official script (reviewed before running) to `%LOCALAPPDATA%\agy\bin`; it shares the desktop app's Google sign-in. One `agy usage` call takes 7-60 s.
 - 2026-12-20 Step 4a: Codex limits (incremental session-log reading) and Antigravity daily activity (read-only local index), per-source state and alerts, `collect --source` (PR #4). Installed; the hourly task collects all three sources.
 - 2026-12-20 Step 3: `collect --notify` with Windows toasts (once per level per cycle + daily reminder), per-repo error tolerance, `schedule install|remove|status`. Installed on the user's laptop: exe via `cargo install --path . --root ~/.agent-meter`, hourly task `agent-meter`; first scheduled run succeeded and sent the warning alert.
 - 2026-12-19 Step 2: GitHub estimator, SQLite, forecast, `status` (PR #2). Live check: the estimate matched the GitHub billing page within a few percent.
@@ -79,18 +80,18 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
 - 2026-12-19 - Alerts: a Windows toast is enough (user).
-- 2026-12-19 - Antigravity quota % via its local language server, approved by the user: the session token is read from the running process on each `collect`, held in memory only (a redacting wrapper type, never logged, printed or stored), sent only to 127.0.0.1 and only to a port owned by that same process; off by default, enabled in config. Antigravity writes no quota to disk, so there is no token-free way.
+- 2026-12-19 (superseded 2026-12-20) - Antigravity quota % via its local language server, approved by the user: the session token is read from the running process on each `collect`, held in memory only (a redacting wrapper type, never logged, printed or stored), sent only to 127.0.0.1 and only to a port owned by that same process; off by default, enabled in config. Antigravity writes no quota to disk, so there is no token-free way.
 - 2026-12-19 - GitHub's Free plan now counts included Actions compute in money ($12 per cycle; Linux $0.006, Windows $0.010, macOS $0.062 per minute, each job rounded up to a whole minute; docs.github.com). agent-meter computes dollars and shows Linux-equivalent minutes ($12 = 2000 min); the old x2/x10 multipliers are gone.
 - 2026-12-19 - The forecast shows its pace (last 7 days and month to date) and runs from the day of the last collect; data older than 24 h is flagged STALE.
 - 2026-12-19 - Exit codes: 0 ok, 1 error or no data, 2 warning (>= 80% used or projected >= 100%), 3 budget used up.
 - 2026-12-20 - Data lives in `~/.agent-meter/` (DB, installed exe), like `~/.codex` and `~/.claude`; `%LOCALAPPDATA%` is avoided because the Claude desktop app sees a private copy of folders it creates there.
 - 2026-12-20 - The scheduled task runs `conhost.exe --headless` (no window flashing), only while the user is logged on (toasts need the session), runs on battery, catches up after sleep, 15-minute time limit. The user approved registering it.
 - 2026-12-20 - Research: Antigravity also has an official `agy usage --json` (Antigravity CLI v1.5.22+, docs: antigravity.google/docs/cli/commands/usage) that prints per-model-group quota and reset times; third-party tools moved to it from the local-server/CSRF-token route. Preferred over reading the token if the user agrees.
+- 2026-12-20 - Antigravity quota comes only from `agy usage --json`; agent-meter never reads Antigravity tokens (user's choice). Output: `command.data.groups[].buckets[]` with `id`, `window`, `remaining_fraction`, `reset_time`.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Step 4b: Antigravity quota - waiting for the user's choice between the official `agy usage --json` (Antigravity CLI v1.5.22+, not installed; Windows install method still to find) and the earlier approved local-language-server route.
-2. Step 5: Claude tap (brief for the `agent-config` session) + Claude collector.
+1. Step 5: Claude tap (brief for the `agent-config` session) + Claude collector.
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.

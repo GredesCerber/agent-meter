@@ -16,7 +16,7 @@ AI coding agents are cheap until they aren't. They push branches that start CI r
 | GitHub Actions | Cost this billing cycle per repository, in dollars and Linux-equivalent minutes | GitHub REST API (job timings, or the billing API with a "Plan: read" token) |
 | Claude Code | 5-hour and 7-day limit usage | Snapshots written by your statusline command |
 | Codex | 5-hour and weekly limit usage, with alerts | `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME/sessions`), read incrementally, read-only |
-| Google Antigravity | Daily activity (conversations, agent steps); no quota yet | `~/.gemini/antigravity/conversation_summaries.db`, opened read-only; titles and paths are never read |
+| Google Antigravity | Quota (per limit bucket, with alerts) plus daily activity (conversations, agent steps) | Quota: the official `agy usage --json` (Antigravity CLI 1.5.22 or newer, installed and signed in). Activity: `~/.gemini/antigravity/conversation_summaries.db`, opened read-only; titles and paths are never read |
 
 ## How it works
 
@@ -45,11 +45,11 @@ agent-meter report -o out.html            # HTML report with charts (planned)
 
 `collect` needs a GitHub token: it reads `GH_TOKEN`, or falls back to `gh auth token`. A repository whose API calls fail is skipped and listed on stderr; the rest is still collected.
 
-Sources are independent: if one fails (no token, unreadable file) the error goes to stderr, the others are still collected and `collect` exits with `1`. A missing Antigravity database is reported as "not installed"; a locked one as "data unavailable", and neither fails the run.
+Sources are independent: if one fails (no token, unreadable file) the error goes to stderr, the others are still collected and `collect` exits with `1`. A missing Antigravity database is reported as "not installed"; a locked one as "data unavailable", and neither fails the run. A missing Antigravity CLI is reported as "not available" and does not fail the run either.
 
 **Codex limits:** the logs are read incrementally (a cursor per file, only complete lines), so after the first run a collect takes a fraction of a second. A snapshot is stored only when a window's percentage or reset time changes. `status` shows the latest value per window with local times, and "0% since reset" when a window has reset with no session since. There is no forecast for these windows; the alert is a warning when the weekly window reaches 80% and critical at 100% or when Codex reports the limit as reached (the 5-hour window alone never warns).
 
-**Antigravity:** conversations are counted on the local day they were last modified, so a conversation that keeps being used moves to its latest day. Quota percentages are not stored on disk and are not available yet.
+**Antigravity:** conversations are counted on the local day they were last modified, so a conversation that keeps being used moves to its latest day. The quota is not stored on disk, so it comes from the official CLI: `agy usage --json` (run with no window and a 120-second limit; it can take about a minute). Set `ANTIGRAVITY_CLI_PATH` if `agy` is not on `PATH` (on Windows `%LOCALAPPDATA%\agy\bin\agy.exe` is tried automatically). `status` shows one entry per limit bucket with its reset time; a snapshot is stored only when a bucket changes. The alert is a warning when a live bucket reaches 80% used and critical at 100%. Activity and quota are collected independently: if one fails the other is still stored.
 
 **Exit codes of `status`:** `0` fine, `1` error or no data yet, `2` warning, `3` critical; with several sources it is the worst level of all of them. For GitHub, warning means 80% or more used or projected to run out this cycle, critical means the budget is used up.
 

@@ -3,10 +3,11 @@
 //!
 //! The database is opened read-only and only two columns are selected
 //! (`last_modified_time`, `step_count`): titles, previews and workspace paths
-//! are never read or stored. Antigravity keeps no quota on disk, so there is
-//! no quota here.
+//! are never read or stored. Antigravity keeps no quota on disk; the quota
+//! comes from the official CLI (see the `agy` module).
 
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
@@ -14,6 +15,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::agy::{self, QuotaData};
+use crate::forecast::Level;
 use crate::store::Store;
 
 pub const SOURCE: &str = "antigravity";
@@ -140,24 +143,39 @@ pub enum State {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AntigravityData {
     pub state: State,
     pub today: NaiveDate,
     /// Days from `today - 6` to `today` that have activity.
     pub days: Vec<(NaiveDate, i64, i64)>,
+    pub quota: Option<QuotaData>,
+}
+
+impl AntigravityData {
+    /// Something worth showing besides "not installed".
+    pub fn has_data(&self) -> bool {
+        self.state == State::Ok || self.quota.as_ref().is_some_and(QuotaData::has_buckets)
+    }
 }
 
 /// `None` when Antigravity was never collected.
 pub fn load(store: &Store, today: NaiveDate) -> Result<Option<AntigravityData>> {
+    let quota = agy::load(store)?;
     let state = match store.get_meta(STATE_KEY)?.as_deref() {
         Some("ok") => State::Ok,
         Some("missing") => State::NotInstalled,
         Some("unavailable") => State::Unavailable,
+        _ if quota.is_some() => State::NotInstalled,
         _ => return Ok(None),
     };
     let days = store.activity_range(SOURCE, today - Duration::days(6), today)?;
-    Ok(Some(AntigravityData { state, today, days }))
+    Ok(Some(AntigravityData {
+        state,
+        today,
+        days,
+        quota,
+    }))
 }
 
 fn plural(n: i64, noun: &str) -> String {
@@ -165,30 +183,43 @@ fn plural(n: i64, noun: &str) -> String {
 }
 
 /// The Antigravity block of `status`, ending with a newline.
-pub fn render(d: &AntigravityData) -> String {
-    match d.state {
-        State::NotInstalled => return "Antigravity: not installed\n".to_string(),
+pub fn render<Tz: TimeZone>(d: &AntigravityData, now: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: Display,
+{
+    let mut out = match d.state {
+        State::NotInstalled => "Antigravity: not installed\n".to_string(),
         State::Unavailable => {
-            return "Antigravity: data unavailable (database locked or unreadable)\n".to_string();
+            "Antigravity: data unavailable (database locked or unreadable)\n".to_string()
         }
-        State::Ok => {}
+        State::Ok => {
+            let (today_c, today_s) = d
+                .days
+                .iter()
+                .find(|(day, ..)| *day == d.today)
+                .map_or((0, 0), |(_, c, s)| (*c, *s));
+            let (week_c, week_s) = d
+                .days
+                .iter()
+                .fold((0, 0), |(c, s), (_, dc, ds)| (c + dc, s + ds));
+            format!(
+                "Antigravity: today {} / {}; last 7 days {} / {}\n",
+                plural(today_c, "conversation"),
+                plural(today_s, "agent step"),
+                plural(week_c, "conversation"),
+                plural(week_s, "agent step"),
+            )
+        }
+    };
+    if let Some(q) = &d.quota {
+        out.push_str(&agy::render(q, now, tz));
     }
-    let (today_c, today_s) = d
-        .days
-        .iter()
-        .find(|(day, ..)| *day == d.today)
-        .map_or((0, 0), |(_, c, s)| (*c, *s));
-    let (week_c, week_s) = d
-        .days
-        .iter()
-        .fold((0, 0), |(c, s), (_, dc, ds)| (c + dc, s + ds));
-    format!(
-        "Antigravity: today {} / {}; last 7 days {} / {}; quota: not collected yet\n",
-        plural(today_c, "conversation"),
-        plural(today_s, "agent step"),
-        plural(week_c, "conversation"),
-        plural(week_s, "agent step"),
-    )
+    out
+}
+
+/// Alert level of the quota (Ok when there is none).
+pub fn level(d: &AntigravityData, now: DateTime<Utc>) -> Level {
+    d.quota.as_ref().map_or(Level::Ok, |q| agy::level(q, now))
 }
 
 #[cfg(test)]
@@ -298,9 +329,9 @@ mod tests {
             vec![(day("2026-12-18"), 1, 0), (day("2026-12-19"), 2, 15)]
         );
         assert_eq!(
-            render(&d),
+            render(&d, now, &utc),
             "Antigravity: today 2 conversations / 15 agent steps; \
-             last 7 days 3 conversations / 15 agent steps; quota: not collected yet\n"
+             last 7 days 3 conversations / 15 agent steps\n"
         );
 
         // A conversation moves to a later day: the old day is recomputed away.
@@ -328,7 +359,7 @@ mod tests {
             Outcome::NotInstalled
         );
         let d = load(&store, day("2026-12-19")).unwrap().unwrap();
-        assert_eq!(render(&d), "Antigravity: not installed\n");
+        assert_eq!(render(&d, now, &Utc), "Antigravity: not installed\n");
 
         let junk = dir.join("junk.db");
         std::fs::write(
@@ -339,7 +370,7 @@ mod tests {
         let out = collect(&store, &junk, now, &Utc).unwrap();
         assert!(matches!(out, Outcome::Unavailable(_)), "{out:?}");
         let d = load(&store, day("2026-12-19")).unwrap().unwrap();
-        assert!(render(&d).contains("data unavailable"));
+        assert!(render(&d, now, &Utc).contains("data unavailable"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
