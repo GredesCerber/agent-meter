@@ -3,7 +3,7 @@
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
-use crate::forecast::{Forecast, Input, Reach, WARN_PCT, exit_code, forecast};
+use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
 
 const TOP_REPOS: usize = 10;
 
@@ -19,27 +19,53 @@ pub struct StatusInput<'a> {
     pub collected_at: Option<DateTime<Utc>>,
 }
 
-/// Returns the text and the process exit code.
-pub fn render(input: &StatusInput<'_>) -> (String, u8) {
-    let Some(collected) = input.collected_at else {
-        return (
-            "No data yet: run `agent-meter collect` first.\n".to_string(),
-            1,
-        );
-    };
+/// Forecast and alert level for the current cycle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Evaluation {
+    pub forecast: Forecast,
+    pub level: Level,
+    /// The day the forecast is anchored to (the day of the last collect).
+    pub today: NaiveDate,
+}
+
+/// `None` when nothing has been collected yet.
+pub fn evaluate(input: &StatusInput<'_>) -> Option<Evaluation> {
+    let collected = input.collected_at?;
     // Forecast from the day of the last collect: days without data must not
     // dilute the burn rate and silently weaken the warning.
     let today = collected.date_naive().clamp(
         input.cycle_start,
         input.now.date_naive().max(input.cycle_start),
     );
-    let f = forecast(&Input {
+    let forecast = forecast(&Input {
         daily: input.daily,
         today,
         cycle_start: input.cycle_start,
         cycle_end: input.cycle_end,
         budget: INCLUDED_USD,
     });
+    let level = level(&forecast);
+    Some(Evaluation {
+        forecast,
+        level,
+        today,
+    })
+}
+
+/// Returns the text and the process exit code.
+pub fn render(input: &StatusInput<'_>) -> (String, u8) {
+    let (
+        Some(collected),
+        Some(Evaluation {
+            forecast: f, today, ..
+        }),
+    ) = (input.collected_at, evaluate(input))
+    else {
+        return (
+            "No data yet: run `agent-meter collect` first.\n".to_string(),
+            1,
+        );
+    };
     let last_day = input.cycle_end - Duration::days(1);
     let mut out = String::new();
     out.push_str(&format!(

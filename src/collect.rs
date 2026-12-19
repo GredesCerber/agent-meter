@@ -1,6 +1,6 @@
 //! Pull Actions data from GitHub into the local store.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::billing::{self, Prices};
@@ -16,6 +16,19 @@ pub struct Summary {
     pub runs_seen: usize,
     pub runs_skipped: usize,
     pub jobs_stored: usize,
+    /// Private repos whose API calls failed: (repo, short error).
+    pub failed: Vec<(String, String)>,
+}
+
+/// First line of an error chain, capped, for one-line reporting.
+fn short_error(e: &anyhow::Error) -> String {
+    let full = format!("{e:#}");
+    let line = full.lines().next().unwrap_or("").trim();
+    let mut out: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        out.push('…');
+    }
+    out
 }
 
 /// Convert an API job into a stored row; `None` unless it is completed.
@@ -68,9 +81,18 @@ pub fn collect(
             Ok(()) => store.commit()?,
             Err(e) => {
                 store.rollback();
-                return Err(e);
+                summary
+                    .failed
+                    .push((repo.full_name.clone(), short_error(&e)));
             }
         }
+    }
+    if summary.private_scanned > 0 && summary.failed.len() == summary.private_scanned {
+        bail!(
+            "all {} private repos failed; first error: {}",
+            summary.private_scanned,
+            summary.failed[0].1
+        );
     }
     store.set_meta(COLLECTED_AT_KEY, &seen_at)?;
     Ok(summary)
@@ -115,6 +137,7 @@ mod tests {
     use std::cell::Cell;
 
     struct Fake {
+        fail_repos: Vec<String>,
         repos: Vec<Repo>,
         runs: Vec<Run>,
         jobs: Vec<Job>,
@@ -125,7 +148,10 @@ mod tests {
         fn repos(&self) -> Result<Vec<Repo>> {
             Ok(self.repos.clone())
         }
-        fn runs(&self, _: &str, _: NaiveDate) -> Result<Vec<Run>> {
+        fn runs(&self, repo: &str, _: NaiveDate) -> Result<Vec<Run>> {
+            if self.fail_repos.iter().any(|r| r == repo) {
+                anyhow::bail!("HTTP 502 for {repo}");
+            }
             Ok(self.runs.clone())
         }
         fn jobs(&self, _: &str, _: i64) -> Result<Vec<Job>> {
@@ -138,6 +164,7 @@ mod tests {
         let page: JobsPage =
             serde_json::from_str(include_str!("../tests/fixtures/github_jobs.json")).unwrap();
         Fake {
+            fail_repos: vec![],
             repos: vec![
                 Repo {
                     full_name: "o/private".into(),
@@ -232,5 +259,41 @@ mod tests {
             3,
             "upserts keep one row per job"
         );
+    }
+
+    fn private(name: &str) -> Repo {
+        Repo {
+            full_name: name.into(),
+            private: true,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn one_failing_repo_does_not_abort_the_collect() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        api.repos = vec![private("o/bad"), private("o/good")];
+        api.fail_repos = vec!["o/bad".into()];
+        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let s = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!(s.private_scanned, 2);
+        assert_eq!(s.failed.len(), 1);
+        assert_eq!(s.failed[0].0, "o/bad");
+        assert!(s.failed[0].1.contains("502"));
+        assert_eq!(s.jobs_stored, 3, "the healthy repo is stored");
+        assert!(store.get_meta(COLLECTED_AT_KEY).unwrap().is_some());
+    }
+
+    #[test]
+    fn all_repos_failing_is_an_error() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        api.repos = vec![private("o/a"), private("o/b")];
+        api.fail_repos = vec!["o/a".into(), "o/b".into()];
+        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let err = collect(&api, &store, since, &Prices::default(), now()).unwrap_err();
+        assert!(format!("{err:#}").contains("all 2 private repos failed"));
+        assert!(store.get_meta(COLLECTED_AT_KEY).unwrap().is_none());
     }
 }

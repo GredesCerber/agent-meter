@@ -5,10 +5,11 @@ A local-first monitor for what AI coding agents cost: GitHub Actions minutes acr
 ## Run and test
 - Build/run: `cargo run -- <collect|status|report>`; test: `cargo test`; lint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`. All must be green before a push (CI runs them on Ubuntu and Windows).
 - Runtime: Rust 1.99, pinned in `rust-toolchain.toml`.
+- Installed copy: `cargo install --path . --root ~/.agent-meter --locked --force` (the hourly task runs `~/.agent-meter/bin/agent-meter.exe`; reinstall after merging changes). Data: `~/.agent-meter/agent-meter.db`.
 - On this laptop run cargo from PowerShell, not Git Bash (Git Bash's `link` shadows the MSVC linker).
 
 ## Layout
-- `src/` - the `agent-meter` binary: `github` (REST client, token), `billing` (prices, rounding), `store` (SQLite), `collect`, `forecast`, `status`, `secret` (redacting token wrapper).
+- `src/` - the `agent-meter` binary: `github` (REST client, token), `billing` (prices, rounding), `store` (SQLite), `collect`, `forecast`, `status`, `alert` (dedup rules), `notify` (toasts), `schedule` (Task Scheduler), `secret` (redacting token wrapper).
 - `tests/fixtures/` - made-up sample data for parser tests.
 - `docs/STATUS.md` - current state, plan, decisions.
 

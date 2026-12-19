@@ -264,7 +264,7 @@ impl Store {
     }
 }
 
-/// Database path: `--db` flag, else `AGENT_METER_DB`, else the per-user data dir.
+/// Database path: `--db` flag, else `AGENT_METER_DB`, else `~/.agent-meter/agent-meter.db`.
 pub fn resolve_db_path(flag: Option<PathBuf>, env: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(p) = flag {
         return Ok(p);
@@ -272,9 +272,8 @@ pub fn resolve_db_path(flag: Option<PathBuf>, env: Option<std::ffi::OsString>) -
     if let Some(p) = env.filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let dirs = directories::ProjectDirs::from("", "", "agent-meter")
-        .context("cannot determine a data directory for this user")?;
-    Ok(dirs.data_local_dir().join("agent-meter.db"))
+    let dirs = directories::BaseDirs::new().context("cannot determine the home directory")?;
+    Ok(dirs.home_dir().join(".agent-meter").join("agent-meter.db"))
 }
 
 #[cfg(test)]
@@ -383,6 +382,6 @@ mod tests {
         );
         assert_eq!(resolve_db_path(None, env).unwrap(), PathBuf::from("env.db"));
         let default = resolve_db_path(None, None).unwrap();
-        assert!(default.ends_with("agent-meter.db"));
+        assert!(default.ends_with(PathBuf::from(".agent-meter").join("agent-meter.db")));
     }
 }

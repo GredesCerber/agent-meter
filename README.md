@@ -31,13 +31,24 @@ AI coding agents are cheap until they aren't. They push branches that start CI r
 - **One binary.** Written in Rust; nothing to install besides the exe.
 - **Honest numbers.** When a figure is an estimate it says so; when a source goes quiet it shows "last seen", never a fake zero.
 
-## Planned commands
+## Usage
 
 ```
-agent-meter collect --notify   # fetch fresh data, alert on crossed thresholds
-agent-meter status             # terminal summary; non-zero exit when a threshold is crossed
-agent-meter report -o out.html # self-contained HTML report with charts
+agent-meter collect [--notify]            # fetch fresh data; --notify raises a Windows toast
+agent-meter status                        # terminal summary with forecast and exit code
+agent-meter schedule install [--every N]  # run `collect --notify` every N minutes (default 60, min 15)
+agent-meter schedule remove               # delete the scheduled task
+agent-meter schedule status               # show the scheduled task
+agent-meter report -o out.html            # HTML report with charts (planned)
 ```
+
+`collect` needs a GitHub token: it reads `GH_TOKEN`, or falls back to `gh auth token`. A repository whose API calls fail is skipped and listed on stderr; the rest is still collected.
+
+**Exit codes of `status`:** `0` fine, `1` error or no data yet, `2` warning (80% or more used, or projected to run out this cycle), `3` budget used up.
+
+**Where the data lives:** `~/.agent-meter/agent-meter.db` (SQLite). Override it with `--db <file>` or the `AGENT_METER_DB` environment variable.
+
+**Alerts:** with `--notify`, a Windows toast appears when the level rises (fine to warning, warning to critical), once per level per billing cycle, plus a reminder every 24 hours while the level stays at warning or critical. A new billing cycle starts afresh. `schedule install` registers a Task Scheduler task that runs only while you are logged on, with no visible window; use `--dry-run` to see the exact `schtasks` command first. Install it from a stable location (`cargo install --path .`), not from `target/`. On other systems, run `agent-meter collect --notify` from cron.
 
 ## Building
 
