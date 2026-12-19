@@ -1,0 +1,7 @@
+/target
+# Local data never goes into the repository
+*.db
+*.sqlite
+*.sqlite3
+/agent-meter.toml
+/report*.html

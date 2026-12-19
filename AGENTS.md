@@ -1,12 +1,15 @@
 # agent-meter
 
-A local-first monitor for what AI coding agents cost: GitHub Actions minutes across all repositories of an account, Claude Code and Codex plan limits. It forecasts when a limit will run out and warns before the bill or the lockout comes. Public portfolio project.
+A local-first monitor for what AI coding agents cost: GitHub Actions minutes across all repositories of an account, Claude Code, Codex and Google Antigravity usage. It forecasts when a limit will run out and warns before the bill or the lockout comes. Public portfolio project.
 
 ## Run and test
-- Not built yet. The planned stack and commands are in `docs/STATUS.md`, section Plan.
-- Runtime: Rust stable (pinned in `rust-toolchain.toml` once the crate exists).
+- Build/run: `cargo run -- <collect|status|report>`; test: `cargo test`; lint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`. All must be green before a push (CI runs them on Ubuntu and Windows).
+- Runtime: Rust 1.99, pinned in `rust-toolchain.toml`.
+- On this laptop run cargo from PowerShell, not Git Bash (Git Bash's `link` shadows the MSVC linker).
 
 ## Layout
+- `src/` - the `agent-meter` binary.
+- `tests/fixtures/` - made-up sample data for parser tests.
 - `docs/STATUS.md` - current state, plan, decisions.
 
 ## Conventions
@@ -20,4 +23,4 @@ A local-first monitor for what AI coding agents cost: GitHub Actions minutes acr
 
 ## More
 - Current state and next steps: `docs/STATUS.md`.
-- Work folder (logs, test output, drafts): `C:\dev\work\agent-meter\`
+- Logs, test output and drafts go to a work folder outside the repository, never into it.
