@@ -1,0 +1,388 @@
+//! SQLite persistence. All writes are idempotent upserts.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use rusqlite::{Connection, OptionalExtension, params};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS repos (
+    full_name TEXT PRIMARY KEY,
+    private   INTEGER NOT NULL,
+    archived  INTEGER NOT NULL,
+    seen_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    repo        TEXT NOT NULL,
+    run_id      INTEGER NOT NULL,
+    run_attempt INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    workflow    TEXT,
+    created_at  TEXT,
+    PRIMARY KEY (repo, run_id)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id           INTEGER NOT NULL,
+    run_attempt      INTEGER NOT NULL,
+    repo             TEXT NOT NULL,
+    run_id           INTEGER NOT NULL,
+    workflow         TEXT,
+    os               TEXT NOT NULL,
+    free             INTEGER NOT NULL,
+    started_at       TEXT,
+    completed_at     TEXT NOT NULL,
+    billable_minutes INTEGER NOT NULL,
+    cost_usd         REAL NOT NULL,
+    conclusion       TEXT,
+    PRIMARY KEY (job_id, run_attempt)
+);
+CREATE INDEX IF NOT EXISTS jobs_completed ON jobs (completed_at);
+";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRow {
+    pub repo: String,
+    pub run_id: i64,
+    pub run_attempt: i64,
+    pub status: String,
+    pub workflow: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub job_id: i64,
+    pub run_attempt: i64,
+    pub repo: String,
+    pub run_id: i64,
+    pub workflow: Option<String>,
+    pub os: String,
+    pub free: bool,
+    pub started_at: Option<String>,
+    pub completed_at: String,
+    pub billable_minutes: i64,
+    pub cost_usd: f64,
+    pub conclusion: Option<String>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating database directory {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening database {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(SCHEMA)?;
+        let have: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .optional()?
+            .flatten();
+        match have {
+            None => {
+                conn.execute(
+                    "INSERT INTO schema_version (version) VALUES (?1)",
+                    [SCHEMA_VERSION],
+                )?;
+            }
+            Some(v) if v > SCHEMA_VERSION => {
+                anyhow::bail!("database schema version {v} is newer than this build supports")
+            }
+            Some(_) => {}
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn begin(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback(&self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+
+    pub fn upsert_repo(
+        &self,
+        full_name: &str,
+        private: bool,
+        archived: bool,
+        seen_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repos (full_name, private, archived, seen_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(full_name) DO UPDATE SET
+               private = excluded.private, archived = excluded.archived, seen_at = excluded.seen_at",
+            params![full_name, private, archived, seen_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_run(&self, r: &RunRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO runs (repo, run_id, run_attempt, status, workflow, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo, run_id) DO UPDATE SET
+               run_attempt = excluded.run_attempt, status = excluded.status,
+               workflow = excluded.workflow, created_at = excluded.created_at",
+            params![
+                r.repo,
+                r.run_id,
+                r.run_attempt,
+                r.status,
+                r.workflow,
+                r.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// True when the stored run is completed and at the same attempt, so its
+    /// jobs need not be fetched again.
+    pub fn run_is_done(&self, repo: &str, run_id: i64, attempt: i64) -> Result<bool> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT run_attempt, status FROM runs WHERE repo = ?1 AND run_id = ?2",
+                params![repo, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(matches!(row, Some((a, s)) if a == attempt && s == "completed"))
+    }
+
+    pub fn upsert_job(&self, j: &JobRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO jobs (job_id, run_attempt, repo, run_id, workflow, os, free, started_at,
+                               completed_at, billable_minutes, cost_usd, conclusion)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(job_id, run_attempt) DO UPDATE SET
+               repo = excluded.repo, run_id = excluded.run_id, workflow = excluded.workflow,
+               os = excluded.os, free = excluded.free, started_at = excluded.started_at,
+               completed_at = excluded.completed_at, billable_minutes = excluded.billable_minutes,
+               cost_usd = excluded.cost_usd, conclusion = excluded.conclusion",
+            params![
+                j.job_id,
+                j.run_attempt,
+                j.repo,
+                j.run_id,
+                j.workflow,
+                j.os,
+                j.free,
+                j.started_at,
+                j.completed_at,
+                j.billable_minutes,
+                j.cost_usd,
+                j.conclusion
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn job_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))?)
+    }
+
+    pub fn repo_count(&self, private: bool) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM repos WHERE private = ?1",
+            [private],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Cost per repository for jobs completed in `[start, end)`, biggest first.
+    pub fn repo_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(String, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, SUM(cost_usd) AS c FROM jobs
+             WHERE substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2
+             GROUP BY repo HAVING c > 0 ORDER BY c DESC, repo",
+        )?;
+        let rows = stmt.query_map(params![start.to_string(), end.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cost per UTC day for jobs completed in `[start, end)`.
+    pub fn daily_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveDate, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT substr(completed_at, 1, 10) AS d, SUM(cost_usd) FROM jobs
+             WHERE d >= ?1 AND d < ?2 GROUP BY d ORDER BY d",
+        )?;
+        let rows = stmt.query_map(params![start.to_string(), end.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (d, c) = row?;
+            out.push((d.parse::<NaiveDate>().context("bad date in jobs table")?, c));
+        }
+        Ok(out)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+}
+
+/// Database path: `--db` flag, else `AGENT_METER_DB`, else the per-user data dir.
+pub fn resolve_db_path(flag: Option<PathBuf>, env: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(p) = flag {
+        return Ok(p);
+    }
+    if let Some(p) = env.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let dirs = directories::ProjectDirs::from("", "", "agent-meter")
+        .context("cannot determine a data directory for this user")?;
+    Ok(dirs.data_local_dir().join("agent-meter.db"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: i64, attempt: i64, repo: &str, day: &str, cost: f64) -> JobRow {
+        JobRow {
+            job_id: id,
+            run_attempt: attempt,
+            repo: repo.into(),
+            run_id: 1,
+            workflow: Some("CI".into()),
+            os: "linux".into(),
+            free: false,
+            started_at: Some(format!("{day}T10:00:00Z")),
+            completed_at: format!("{day}T10:05:00Z"),
+            billable_minutes: 5,
+            cost_usd: cost,
+            conclusion: Some("success".into()),
+        }
+    }
+
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn same_job_twice_keeps_one_row_and_updates() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_job(&job(1, 1, "a/b", "2026-12-03", 0.03)).unwrap();
+        s.upsert_job(&job(1, 1, "a/b", "2026-12-03", 0.06)).unwrap();
+        assert_eq!(s.job_count().unwrap(), 1);
+        let costs = s.repo_costs(d("2026-12-01"), d("2027-01-01")).unwrap();
+        assert_eq!(costs, vec![("a/b".to_string(), 0.06)]);
+    }
+
+    #[test]
+    fn rerun_attempt_adds_a_row() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_job(&job(1, 1, "a/b", "2026-12-03", 0.03)).unwrap();
+        s.upsert_job(&job(1, 2, "a/b", "2026-12-04", 0.03)).unwrap();
+        assert_eq!(s.job_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn costs_are_filtered_by_cycle_and_grouped() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_job(&job(1, 1, "a/b", "2026-11-30", 1.0)).unwrap();
+        s.upsert_job(&job(2, 1, "a/b", "2026-12-01", 0.5)).unwrap();
+        s.upsert_job(&job(3, 1, "a/c", "2026-12-01", 0.25)).unwrap();
+        s.upsert_job(&job(4, 1, "a/b", "2026-12-02", 0.5)).unwrap();
+        s.upsert_job(&job(5, 1, "a/b", "2027-01-01", 9.0)).unwrap();
+        let (start, end) = (d("2026-12-01"), d("2027-01-01"));
+        assert_eq!(
+            s.repo_costs(start, end).unwrap(),
+            vec![("a/b".to_string(), 1.0), ("a/c".to_string(), 0.25)]
+        );
+        assert_eq!(
+            s.daily_costs(start, end).unwrap(),
+            vec![(d("2026-12-01"), 0.75), (d("2026-12-02"), 0.5)]
+        );
+    }
+
+    #[test]
+    fn run_done_only_when_completed_at_same_attempt() {
+        let s = Store::open_in_memory().unwrap();
+        let mut r = RunRow {
+            repo: "a/b".into(),
+            run_id: 7,
+            run_attempt: 1,
+            status: "in_progress".into(),
+            workflow: None,
+            created_at: None,
+        };
+        assert!(!s.run_is_done("a/b", 7, 1).unwrap());
+        s.upsert_run(&r).unwrap();
+        assert!(!s.run_is_done("a/b", 7, 1).unwrap());
+        r.status = "completed".into();
+        s.upsert_run(&r).unwrap();
+        assert!(s.run_is_done("a/b", 7, 1).unwrap());
+        assert!(!s.run_is_done("a/b", 7, 2).unwrap());
+    }
+
+    #[test]
+    fn repos_and_meta_upsert() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_repo("a/b", true, false, "t1").unwrap();
+        s.upsert_repo("a/b", true, false, "t2").unwrap();
+        s.upsert_repo("a/c", false, false, "t2").unwrap();
+        assert_eq!(s.repo_count(true).unwrap(), 1);
+        assert_eq!(s.repo_count(false).unwrap(), 1);
+        assert_eq!(s.get_meta("k").unwrap(), None);
+        s.set_meta("k", "v1").unwrap();
+        s.set_meta("k", "v2").unwrap();
+        assert_eq!(s.get_meta("k").unwrap().as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn db_path_precedence() {
+        let flag = Some(PathBuf::from("flag.db"));
+        let env = Some(std::ffi::OsString::from("env.db"));
+        assert_eq!(
+            resolve_db_path(flag, env.clone()).unwrap(),
+            PathBuf::from("flag.db")
+        );
+        assert_eq!(resolve_db_path(None, env).unwrap(), PathBuf::from("env.db"));
+        let default = resolve_db_path(None, None).unwrap();
+        assert!(default.ends_with("agent-meter.db"));
+    }
+}

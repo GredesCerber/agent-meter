@@ -1,0 +1,5 @@
+[
+  { "full_name": "example-owner/private-app", "private": true, "archived": false, "id": 1 },
+  { "full_name": "example-owner/public-lib", "private": false, "archived": false, "id": 2 },
+  { "full_name": "example-owner/old-thing", "private": true, "archived": true, "id": 3 }
+]
