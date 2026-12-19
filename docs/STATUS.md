@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-20 Step 4a: Codex limits (incremental session-log reading) and Antigravity daily activity (read-only local index), per-source state and alerts, `collect --source` (PR #4). Installed; the hourly task collects all three sources.
 - 2026-12-20 Step 3: `collect --notify` with Windows toasts (once per level per cycle + daily reminder), per-repo error tolerance, `schedule install|remove|status`. Installed on the user's laptop: exe via `cargo install --path . --root ~/.agent-meter`, hourly task `agent-meter`; first scheduled run succeeded and sent the warning alert.
 - 2026-12-19 Step 2: GitHub estimator, SQLite, forecast, `status` (PR #2). Live check: the estimate matched the GitHub billing page within a few percent.
 - 2026-12-19 Step 1: scaffold, CI, bilingual README (PR #1).
@@ -68,6 +69,12 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Larger runners are priced as standard; archived repos are still scanned; ~2 s per API call (a full collect takes minutes) - investigate before scheduling.
 - Whether a Free account is blocked or charged at 100% depends on the account's spending limit; not checked.
 
+## Known limits of the Codex / Antigravity collectors (fix later)
+- `limit_snapshots` and `file_cursors` are never pruned.
+- Collect failures in the hidden scheduled task are only visible via the task's exit code; store the last error per source and show it in `status`.
+- An "unavailable" Antigravity DB (e.g. locked) hides previously collected activity in `status`.
+- If Codex `resets_at` jitters across midnight UTC, the alert cycle key changes and may re-toast.
+
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
@@ -78,10 +85,12 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Exit codes: 0 ok, 1 error or no data, 2 warning (>= 80% used or projected >= 100%), 3 budget used up.
 - 2026-12-20 - Data lives in `~/.agent-meter/` (DB, installed exe), like `~/.codex` and `~/.claude`; `%LOCALAPPDATA%` is avoided because the Claude desktop app sees a private copy of folders it creates there.
 - 2026-12-20 - The scheduled task runs `conhost.exe --headless` (no window flashing), only while the user is logged on (toasts need the session), runs on battery, catches up after sleep, 15-minute time limit. The user approved registering it.
+- 2026-12-20 - Research: Antigravity also has an official `agy usage --json` (Antigravity CLI v1.5.22+, docs: antigravity.google/docs/cli/commands/usage) that prints per-model-group quota and reset times; third-party tools moved to it from the local-server/CSRF-token route. Preferred over reading the token if the user agrees.
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Step 4: Codex collector (limit snapshots from session logs), then Antigravity (activity from its local index; quota via the local language server as decided).
+1. Step 4b: Antigravity quota - waiting for the user's choice between the official `agy usage --json` (Antigravity CLI v1.5.22+, not installed; Windows install method still to find) and the earlier approved local-language-server route.
+2. Step 5: Claude tap (brief for the `agent-config` session) + Claude collector.
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.
