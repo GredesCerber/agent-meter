@@ -12,6 +12,8 @@ use crate::store::Store;
 
 pub const STATE_KEY: &str = "alert:github";
 pub const TITLE: &str = "agent-meter: GitHub Actions";
+pub const CODEX_STATE_KEY: &str = "alert:codex";
+pub const CODEX_TITLE: &str = "agent-meter: Codex";
 /// How long an unchanged Warning/Critical level stays quiet.
 const REMINDER_AFTER: Duration = Duration::hours(24);
 
@@ -92,10 +94,10 @@ pub fn body(level: Level, f: &Forecast) -> String {
     text
 }
 
-fn load_state(store: &Store) -> Result<Option<AlertState>> {
+fn load_state(store: &Store, key: &str) -> Result<Option<AlertState>> {
     // A corrupt value is treated as "never notified" rather than an error.
     Ok(store
-        .get_meta(STATE_KEY)?
+        .get_meta(key)?
         .and_then(|s| serde_json::from_str(&s).ok()))
 }
 
@@ -110,11 +112,35 @@ pub fn apply(
     cycle_start: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let prev = load_state(store)?;
+    apply_keyed(
+        store,
+        notifier,
+        STATE_KEY,
+        TITLE,
+        level,
+        &|l| body(l, forecast),
+        cycle_start,
+        now,
+    )
+}
+
+/// The same rules for any source: its own state key, toast title and text.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_keyed(
+    store: &Store,
+    notifier: &dyn Notifier,
+    key: &str,
+    title: &str,
+    level: Level,
+    text: &dyn Fn(Level) -> String,
+    cycle_start: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let prev = load_state(store, key)?;
     let alert = decide(prev.as_ref(), level, cycle_start, now);
     let mut shown = false;
     if let Some(alert) = alert {
-        match notifier.notify(TITLE, &body(alert.level, forecast)) {
+        match notifier.notify(title, &text(alert.level)) {
             Ok(()) => shown = true,
             Err(e) => {
                 eprintln!("agent-meter: warning: could not show notification: {e:#}");
@@ -123,7 +149,7 @@ pub fn apply(
         }
     }
     let next = next_state(prev.as_ref(), level, cycle_start, now, shown);
-    store.set_meta(STATE_KEY, &serde_json::to_string(&next)?)?;
+    store.set_meta(key, &serde_json::to_string(&next)?)?;
     Ok(shown)
 }
 
@@ -317,6 +343,37 @@ mod tests {
         assert_eq!(store.get_meta(STATE_KEY).unwrap(), None);
         let good = Recorder::default();
         assert!(apply(&store, &good, Level::Warning, &f, cs, t(NOW)).unwrap());
+    }
+
+    #[test]
+    fn sources_keep_separate_state() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recorder::default();
+        let cs = d("2026-12-01");
+        let f = forecast(10.0, Reach::NotThisCycle, 90.0);
+        assert!(apply(&store, &rec, Level::Warning, &f, cs, t(NOW)).unwrap());
+        // Codex has not been announced yet, even though GitHub has.
+        let text = |_: Level| "Weekly limit at 84% (resets Tue 15:08).".to_string();
+        let shown = |at: &str| {
+            apply_keyed(
+                &store,
+                &rec,
+                CODEX_STATE_KEY,
+                CODEX_TITLE,
+                Level::Warning,
+                &text,
+                cs,
+                t(at),
+            )
+            .unwrap()
+        };
+        assert!(shown(NOW));
+        assert!(!shown("2026-12-19T13:00:00Z"));
+        let sent = rec.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].0, "agent-meter: Codex");
+        assert!(store.get_meta(CODEX_STATE_KEY).unwrap().is_some());
+        assert!(store.get_meta(STATE_KEY).unwrap().is_some());
     }
 
     #[test]

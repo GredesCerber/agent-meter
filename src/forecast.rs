@@ -128,7 +128,12 @@ pub fn level(f: &Forecast) -> Level {
 
 /// Process exit code for `status`: 0 ok, 2 warning, 3 critical.
 pub fn exit_code(f: &Forecast) -> u8 {
-    match level(f) {
+    level_code(level(f))
+}
+
+/// Exit code for an alert level: 0 ok, 2 warning, 3 critical.
+pub fn level_code(level: Level) -> u8 {
+    match level {
         Level::Ok => 0,
         Level::Warning => 2,
         Level::Critical => 3,

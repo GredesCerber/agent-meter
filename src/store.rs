@@ -42,7 +42,45 @@ CREATE TABLE IF NOT EXISTS jobs (
     PRIMARY KEY (job_id, run_attempt)
 );
 CREATE INDEX IF NOT EXISTS jobs_completed ON jobs (completed_at);
+CREATE TABLE IF NOT EXISTS file_cursors (
+    path   TEXT PRIMARY KEY,
+    size   INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    mtime  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS limit_snapshots (
+    source      TEXT NOT NULL,
+    window      TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    used_pct    REAL NOT NULL,
+    resets_at   TEXT,
+    PRIMARY KEY (source, window, observed_at)
+);
+CREATE TABLE IF NOT EXISTS activity (
+    source        TEXT NOT NULL,
+    day           TEXT NOT NULL,
+    conversations INTEGER NOT NULL,
+    steps         INTEGER NOT NULL,
+    PRIMARY KEY (source, day)
+);
 ";
+
+/// How far a log file has been read (`mtime` in milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileCursor {
+    pub size: i64,
+    pub offset: i64,
+    pub mtime: i64,
+}
+
+/// One stored observation of a usage-limit window (times are RFC 3339 UTC).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub window: String,
+    pub observed_at: String,
+    pub used_pct: f64,
+    pub resets_at: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRow {
@@ -247,6 +285,143 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_cursor(&self, path: &str) -> Result<Option<FileCursor>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT size, offset, mtime FROM file_cursors WHERE path = ?1",
+                [path],
+                |r| {
+                    Ok(FileCursor {
+                        size: r.get(0)?,
+                        offset: r.get(1)?,
+                        mtime: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_cursor(&self, path: &str, c: &FileCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO file_cursors (path, size, offset, mtime) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size, offset = excluded.offset, mtime = excluded.mtime",
+            params![path, c.size, c.offset, c.mtime],
+        )?;
+        Ok(())
+    }
+
+    /// The newest stored snapshot of a window strictly before `observed_at`.
+    pub fn snapshot_before(
+        &self,
+        source: &str,
+        window: &str,
+        observed_at: &str,
+    ) -> Result<Option<Snapshot>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT window, observed_at, used_pct, resets_at FROM limit_snapshots
+                 WHERE source = ?1 AND window = ?2 AND observed_at < ?3
+                 ORDER BY observed_at DESC LIMIT 1",
+                params![source, window, observed_at],
+                snapshot_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Returns true when a row was added (false when the key already existed).
+    pub fn insert_snapshot(&self, source: &str, s: &Snapshot) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO limit_snapshots (source, window, observed_at, used_pct, resets_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![source, s.window, s.observed_at, s.used_pct, s.resets_at],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The newest snapshot of every window of a source.
+    pub fn latest_snapshots(&self, source: &str) -> Result<Vec<Snapshot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT window, observed_at, used_pct, resets_at FROM limit_snapshots s
+             WHERE source = ?1 AND observed_at = (
+                 SELECT MAX(observed_at) FROM limit_snapshots
+                 WHERE source = s.source AND window = s.window)
+             ORDER BY window",
+        )?;
+        let rows = stmt.query_map([source], snapshot_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn snapshot_count(&self, source: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM limit_snapshots WHERE source = ?1",
+            [source],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Replace the activity rows of `source` from `from_day` on with `days`
+    /// (day, conversations, steps), in one transaction.
+    pub fn replace_activity(
+        &self,
+        source: &str,
+        from_day: NaiveDate,
+        days: &[(NaiveDate, i64, i64)],
+    ) -> Result<()> {
+        self.begin()?;
+        let result = (|| -> Result<()> {
+            self.conn.execute(
+                "DELETE FROM activity WHERE source = ?1 AND day >= ?2",
+                params![source, from_day.to_string()],
+            )?;
+            for (day, conversations, steps) in days {
+                self.conn.execute(
+                    "INSERT INTO activity (source, day, conversations, steps)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(source, day) DO UPDATE SET
+                       conversations = excluded.conversations, steps = excluded.steps",
+                    params![source, day.to_string(), conversations, steps],
+                )?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.commit(),
+            Err(e) => {
+                self.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Activity rows for days in `[from, to]`, oldest first.
+    pub fn activity_range(
+        &self,
+        source: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<(NaiveDate, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT day, conversations, steps FROM activity
+             WHERE source = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day",
+        )?;
+        let rows = stmt.query_map(params![source, from.to_string(), to.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (d, c, s) = row?;
+            out.push((d.parse::<NaiveDate>().context("bad day in activity")?, c, s));
+        }
+        Ok(out)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -262,6 +437,15 @@ impl Store {
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
     }
+}
+
+fn snapshot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
+    Ok(Snapshot {
+        window: r.get(0)?,
+        observed_at: r.get(1)?,
+        used_pct: r.get(2)?,
+        resets_at: r.get(3)?,
+    })
 }
 
 /// Database path: `--db` flag, else `AGENT_METER_DB`, else `~/.agent-meter/agent-meter.db`.
@@ -370,6 +554,75 @@ mod tests {
         s.set_meta("k", "v1").unwrap();
         s.set_meta("k", "v2").unwrap();
         assert_eq!(s.get_meta("k").unwrap().as_deref(), Some("v2"));
+    }
+
+    fn snap(window: &str, at: &str, pct: f64) -> Snapshot {
+        Snapshot {
+            window: window.into(),
+            observed_at: at.into(),
+            used_pct: pct,
+            resets_at: Some("2026-12-24T12:00:00Z".into()),
+        }
+    }
+
+    #[test]
+    fn snapshots_latest_before_and_idempotent() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(
+            s.insert_snapshot("codex", &snap("5h", "2026-12-19T10:00:00Z", 2.0))
+                .unwrap()
+        );
+        assert!(
+            !s.insert_snapshot("codex", &snap("5h", "2026-12-19T10:00:00Z", 9.0))
+                .unwrap()
+        );
+        s.insert_snapshot("codex", &snap("5h", "2026-12-19T11:00:00Z", 5.0))
+            .unwrap();
+        s.insert_snapshot("codex", &snap("weekly", "2026-12-19T10:30:00Z", 50.0))
+            .unwrap();
+        s.insert_snapshot("other", &snap("5h", "2026-12-19T12:00:00Z", 77.0))
+            .unwrap();
+        let before = s
+            .snapshot_before("codex", "5h", "2026-12-19T11:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.used_pct, 2.0);
+        assert!(
+            s.snapshot_before("codex", "5h", "2026-12-19T10:00:00Z")
+                .unwrap()
+                .is_none()
+        );
+        let latest = s.latest_snapshots("codex").unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!((latest[0].window.as_str(), latest[0].used_pct), ("5h", 5.0));
+        assert_eq!(s.snapshot_count("codex").unwrap(), 3);
+    }
+
+    #[test]
+    fn cursors_and_activity_round_trip() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.get_cursor("f").unwrap(), None);
+        let c = FileCursor {
+            size: 10,
+            offset: 8,
+            mtime: 123,
+        };
+        s.set_cursor("f", &c).unwrap();
+        s.set_cursor("f", &FileCursor { offset: 10, ..c }).unwrap();
+        assert_eq!(s.get_cursor("f").unwrap().unwrap().offset, 10);
+
+        s.replace_activity(
+            "antigravity",
+            d("2026-12-01"),
+            &[(d("2026-12-02"), 1, 4), (d("2026-12-03"), 2, 6)],
+        )
+        .unwrap();
+        s.replace_activity("antigravity", d("2026-12-03"), &[(d("2026-12-03"), 3, 9)])
+            .unwrap();
+        let rows = s
+            .activity_range("antigravity", d("2026-12-01"), d("2026-12-31"))
+            .unwrap();
+        assert_eq!(rows, vec![(d("2026-12-02"), 1, 4), (d("2026-12-03"), 3, 9)]);
     }
 
     #[test]
