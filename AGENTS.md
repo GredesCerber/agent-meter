@@ -1,15 +1,16 @@
 # agent-meter
 
-A local-first monitor for what AI coding agents cost: GitHub Actions minutes across all repositories of an account, Claude Code, Codex and Google Antigravity usage. It forecasts when a limit will run out and warns before the bill or the lockout comes. Public portfolio project.
+Live limits and early alerts for AI coding agents: Claude Code, Codex and Google Antigravity plan limits, and a run-out forecast for GitHub Actions minutes across all repositories of an account. It spends no tokens. Weekly usage history is out of scope (the user's Sunday cleanup report covers it). Public portfolio project.
 
 ## Run and test
-- Build/run: `cargo run -- <collect|status|report>`; test: `cargo test`; lint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`. All must be green before a push (CI runs them on Ubuntu and Windows).
+- Build/run: `cargo run -- <collect|status|enable|schedule>`; test: `cargo test`; lint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`. All must be green before a push (CI runs them on Ubuntu and Windows).
 - Runtime: Rust 1.99, pinned in `rust-toolchain.toml`.
 - Installed copy: `cargo install --path . --root ~/.agent-meter --locked --force` (the hourly task runs `~/.agent-meter/bin/agent-meter.exe`; reinstall after merging changes). Data: `~/.agent-meter/agent-meter.db`.
 - On this laptop run cargo from PowerShell, not Git Bash (Git Bash's `link` shadows the MSVC linker).
 
 ## Layout
-- `src/` - the `agent-meter` binary: `github` (REST client, token), `billing` (prices, rounding), `store` (SQLite), `collect`, `forecast`, `status`, `alert` (dedup rules), `notify` (toasts), `schedule` (Task Scheduler), `secret` (redacting token wrapper).
+- `src/` - the `agent-meter` binary: `github` (REST client, token), `billing` (prices, rounding), `store` (SQLite), `collect`, `forecast`, `status`, `alert` (dedup rules), `notify` (toasts), `schedule` (Task Scheduler), `secret` (redacting token wrapper); sources `claude` (`claude -p /usage`), `codex` + `codex_rpc` (app-server, session logs as fallback), `agy` + `antigravity`; `proc` (exe lookup, no-window spawn, tree kill), `jsonl` (cursors, snapshots on change).
+- Never run `claude -p /usage` from Git Bash: MSYS turns `/usage` into a path and the prompt goes to the model (it cost $0.47 once). The binary spawns it without a shell and has a cost guard.
 - `tests/fixtures/` - made-up sample data for parser tests.
 - `docs/STATUS.md` - current state, plan, decisions.
 

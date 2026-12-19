@@ -1,10 +1,13 @@
-//! Codex limit usage, read from the local session logs
+//! Codex limit usage. The main source is the official app-server
+//! (`codex_rpc`); this module stores what it reports and, when the app-server
+//! cannot be read, falls back to the local session logs
 //! (`~/.codex/sessions/YYYY/MM/DD/*.jsonl`, or `$CODEX_HOME/sessions`).
 //!
 //! The logs are append-only JSON lines. `token_count` events may carry the
 //! account's `rate_limits`; every change of a window is stored as a snapshot.
 //! Files are read incrementally (a cursor per file), and only complete lines.
-//! Nothing here ever writes to the Codex folder or touches `auth.json`.
+//! agent-meter never writes to the Codex folder itself and never reads
+//! `auth.json`; the app-server it starts may refresh Codex's own sign-in.
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::codex_rpc::{Credits, Limits};
 use crate::forecast::Level;
 use crate::jsonl;
 use crate::status::age;
@@ -21,6 +25,12 @@ use crate::store::{FileCursor, Store};
 pub const SOURCE: &str = "codex";
 /// Meta key holding the newest observation (`Latest`, JSON).
 pub const LATEST_KEY: &str = "codex:latest";
+/// Meta key: where the newest data came from, `app-server` or `logs`.
+pub const SOURCE_KEY: &str = "codex:source";
+/// Meta key: the free reset credits (`Credits`, JSON) from the last app-server read.
+pub const CREDITS_KEY: &str = "codex:credits";
+/// A free reset that expires within this long is announced.
+const CREDIT_WARN: Duration = Duration::hours(48);
 /// Only files touched within this many days are scanned on the first run.
 const FIRST_RUN_DAYS: i64 = 35;
 /// An observation older than this is reported as "last seen".
@@ -284,6 +294,82 @@ pub fn collect(store: &Store, sessions: &Path, now: DateTime<Utc>) -> Result<Sum
     Ok(summary)
 }
 
+/// Store what the app-server reported: a snapshot per changed window, the
+/// plan, the "reached" flag and the free reset credits, in one transaction.
+/// Returns the number of new snapshots.
+pub fn store_live(store: &Store, limits: &Limits, now: DateTime<Utc>) -> Result<usize> {
+    store.begin()?;
+    let stored = (|| -> Result<usize> {
+        let mut added = 0;
+        for w in &limits.windows {
+            if jsonl::store_if_changed(store, SOURCE, &w.window, now, w.used_pct, w.resets_at)? {
+                added += 1;
+            }
+        }
+        let latest = Latest {
+            observed_at: now,
+            plan: limits.plan.clone(),
+            reached: limits.reached.clone(),
+        };
+        store.set_meta(LATEST_KEY, &serde_json::to_string(&latest)?)?;
+        store.set_meta(CREDITS_KEY, &serde_json::to_string(&limits.credits)?)?;
+        store.set_meta(SOURCE_KEY, "app-server")?;
+        Ok(added)
+    })();
+    match stored {
+        Ok(added) => {
+            store.commit()?;
+            Ok(added)
+        }
+        Err(e) => {
+            store.rollback();
+            Err(e).context("storing Codex limit snapshots")
+        }
+    }
+}
+
+/// Record that the newest data came from the session logs.
+pub fn mark_from_logs(store: &Store) -> Result<()> {
+    store.set_meta(SOURCE_KEY, "logs")
+}
+
+/// What `collect_preferred` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Collected {
+    /// The app-server answered; `new_snapshots` windows changed.
+    Live { new_snapshots: usize },
+    /// The app-server could not be read (`live_error`); the logs were read instead.
+    Logs {
+        live_error: String,
+        summary: Summary,
+    },
+}
+
+/// Read the limits from the app-server (`reader`; `None` when Codex is not
+/// installed) and, only if that fails, from the session logs under `sessions`.
+pub fn collect_preferred(
+    store: &Store,
+    reader: Option<&dyn crate::codex_rpc::LimitsReader>,
+    sessions: &Path,
+    now: DateTime<Utc>,
+) -> Result<Collected> {
+    let live_error = match reader {
+        None => "Codex CLI not found (set AGENT_METER_CODEX_PATH)".to_string(),
+        Some(r) => match r.read().and_then(|l| store_live(store, &l, now)) {
+            Ok(new_snapshots) => return Ok(Collected::Live { new_snapshots }),
+            Err(e) => format!("{e:#}"),
+        },
+    };
+    let summary = collect(store, sessions, now)?;
+    if summary.events > 0 {
+        mark_from_logs(store)?;
+    }
+    Ok(Collected::Logs {
+        live_error,
+        summary,
+    })
+}
+
 // ---- status and alerts ------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +393,9 @@ pub struct CodexData {
     pub reached: Option<String>,
     pub last_seen: Option<DateTime<Utc>>,
     pub windows: Vec<WindowState>,
+    /// The newest data was read from the session logs, not the app-server.
+    pub from_logs: bool,
+    pub credits: Credits,
 }
 
 /// `None` when no snapshot has been stored.
@@ -327,12 +416,66 @@ pub fn load(store: &Store) -> Result<Option<CodexData>> {
     let latest = store
         .get_meta(LATEST_KEY)?
         .and_then(|s| serde_json::from_str::<Latest>(&s).ok());
+    let from_logs = store.get_meta(SOURCE_KEY)?.as_deref() != Some("app-server");
+    let credits = store
+        .get_meta(CREDITS_KEY)?
+        .and_then(|s| serde_json::from_str::<Credits>(&s).ok())
+        .unwrap_or_default();
     Ok(Some(CodexData {
         plan: latest.as_ref().and_then(|l| l.plan.clone()),
         reached: latest.as_ref().and_then(|l| l.reached.clone()),
         last_seen: latest.map(|l| l.observed_at),
         windows,
+        from_logs,
+        credits,
     }))
+}
+
+/// Free resets that expire within 48 hours: (dedup key, toast text). The key
+/// holds the expiry time only; credit ids are never stored.
+pub fn expiring_credits<Tz: TimeZone>(
+    d: &CodexData,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> Vec<(String, String)>
+where
+    Tz::Offset: Display,
+{
+    if d.credits.available == 0 {
+        return Vec::new();
+    }
+    d.credits
+        .expires
+        .iter()
+        .filter(|e| **e > now && **e - now < CREDIT_WARN)
+        .map(|e| {
+            (
+                format!("alert:codex-credit:{}", e.timestamp()),
+                format!(
+                    "Codex: your free rate-limit reset expires {} — use it or lose it.",
+                    e.with_timezone(tz).format("%a %H:%M")
+                ),
+            )
+        })
+        .collect()
+}
+
+/// "1 free full reset available (expires Dec 26)", or `None` when there is none.
+fn credits_text<Tz: TimeZone>(c: &Credits, now: DateTime<Utc>, tz: &Tz) -> Option<String>
+where
+    Tz::Offset: Display,
+{
+    if c.available == 0 {
+        return None;
+    }
+    let next = c.expires.iter().find(|e| **e > now);
+    let date = |e: &DateTime<Utc>| e.with_timezone(tz).format("%b %-d").to_string();
+    Some(match (c.available, next) {
+        (1, Some(e)) => format!("1 free full reset available (expires {})", date(e)),
+        (1, None) => "1 free full reset available".to_string(),
+        (n, Some(e)) => format!("{n} free full resets available (next expires {})", date(e)),
+        (n, None) => format!("{n} free full resets available"),
+    })
 }
 
 fn order(window: &str) -> (u8, String) {
@@ -416,8 +559,14 @@ where
         Some(p) => format!("Codex (plan: {p}): "),
         None => "Codex: ".to_string(),
     };
-    let windows: Vec<String> = d.windows.iter().map(|w| window_text(w, now, tz)).collect();
+    let mut windows: Vec<String> = d.windows.iter().map(|w| window_text(w, now, tz)).collect();
+    if !d.from_logs {
+        windows.extend(credits_text(&d.credits, now, tz));
+    }
     let mut line = format!("{head}{}", windows.join(", "));
+    if d.from_logs {
+        line.push_str(", from session logs");
+    }
     if let Some(seen) = d.last_seen.filter(|s| now - *s > STALE_AFTER) {
         line.push_str(&format!(", last seen {}", age(now - seen)));
     }
@@ -654,6 +803,8 @@ mod tests {
 
     fn data(five: f64, weekly: f64, reached: Option<&str>) -> CodexData {
         CodexData {
+            from_logs: false,
+            credits: Credits::default(),
             plan: Some("plus".into()),
             reached: reached.map(String::from),
             last_seen: Some(t("2026-12-19T17:40:00Z")),
@@ -759,6 +910,169 @@ mod tests {
             ),
             "Codex rate limit reached (primary)."
         );
+    }
+
+    fn live_limits(weekly: f64, credit_expires: &str) -> Limits {
+        Limits {
+            plan: Some("plus".into()),
+            reached: None,
+            windows: vec![
+                WindowObs {
+                    window: "5h".into(),
+                    used_pct: 2.0,
+                    resets_at: Some(t("2026-12-19T19:41:00Z")),
+                },
+                WindowObs {
+                    window: "weekly".into(),
+                    used_pct: weekly,
+                    resets_at: Some(t("2026-12-24T12:08:00Z")),
+                },
+            ],
+            credits: Credits {
+                available: 1,
+                expires: vec![t(credit_expires)],
+            },
+        }
+    }
+
+    #[test]
+    fn live_data_is_stored_on_change_and_marked() {
+        let store = Store::open_in_memory().unwrap();
+        let first = live_limits(52.0, "2026-12-26T00:35:00Z");
+        assert_eq!(
+            store_live(&store, &first, t("2026-12-19T10:00:00Z")).unwrap(),
+            2
+        );
+        // Same numbers later: no new rows, but the observation time moves.
+        assert_eq!(
+            store_live(&store, &first, t("2026-12-19T11:00:00Z")).unwrap(),
+            0
+        );
+        let more = live_limits(53.0, "2026-12-26T00:35:00Z");
+        assert_eq!(
+            store_live(&store, &more, t("2026-12-19T12:00:00Z")).unwrap(),
+            1
+        );
+        assert_eq!(store.snapshot_count(SOURCE).unwrap(), 3);
+
+        let d = load(&store).unwrap().unwrap();
+        assert!(!d.from_logs);
+        assert_eq!(d.plan.as_deref(), Some("plus"));
+        assert_eq!(d.last_seen, Some(t("2026-12-19T12:00:00Z")));
+        assert_eq!(d.windows[1].used_pct, 53.0);
+        assert_eq!(d.credits.available, 1);
+
+        // A fallback to the logs is shown as such and hides the credit line.
+        mark_from_logs(&store).unwrap();
+        let d = load(&store).unwrap().unwrap();
+        assert!(d.from_logs);
+        let text = render(&d, t("2026-12-19T18:00:00Z"), &msk());
+        assert!(text.contains(", from session logs"), "{text}");
+        assert!(!text.contains("free full reset"), "{text}");
+    }
+
+    struct FakeReader(Result<Limits, String>);
+    impl crate::codex_rpc::LimitsReader for FakeReader {
+        fn read(&self) -> Result<Limits> {
+            self.0.clone().map_err(|e| anyhow::anyhow!(e))
+        }
+    }
+
+    #[test]
+    fn logs_are_only_a_fallback_for_the_app_server() {
+        let dir = tmp("fallback");
+        write_session(&dir);
+        let now = t("2026-12-10T12:00:00Z");
+
+        // The app-server answers: the logs are not even read.
+        let store = Store::open_in_memory().unwrap();
+        let ok = FakeReader(Ok(live_limits(52.0, "2026-12-26T00:35:00Z")));
+        let out = collect_preferred(&store, Some(&ok), &dir, now).unwrap();
+        assert_eq!(out, Collected::Live { new_snapshots: 2 });
+        // Only the two live windows: the fixture's log events were not read.
+        assert_eq!(store.snapshot_count(SOURCE).unwrap(), 2);
+        assert!(!load(&store).unwrap().unwrap().from_logs);
+
+        // It fails: the logs are read and the status says so.
+        let store = Store::open_in_memory().unwrap();
+        let bad = FakeReader(Err("timed out".into()));
+        let Collected::Logs {
+            live_error,
+            summary,
+        } = collect_preferred(&store, Some(&bad), &dir, now).unwrap()
+        else {
+            panic!("expected the fallback");
+        };
+        assert_eq!(live_error, "timed out");
+        assert_eq!(summary.events, 4);
+        let d = load(&store).unwrap().unwrap();
+        assert!(d.from_logs);
+        assert!(render(&d, now, &msk()).contains("from session logs"));
+
+        // No Codex CLI at all: the same fallback.
+        let store = Store::open_in_memory().unwrap();
+        let Collected::Logs { live_error, .. } =
+            collect_preferred(&store, None, &dir, now).unwrap()
+        else {
+            panic!("expected the fallback");
+        };
+        assert!(live_error.contains("not found"), "{live_error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_reset_is_shown_in_the_status_line() {
+        let mut d = data(2.0, 52.0, None);
+        d.credits = Credits {
+            available: 1,
+            expires: vec![t("2026-12-26T00:35:00Z")],
+        };
+        let text = render(&d, t(NOW), &msk());
+        assert_eq!(
+            text,
+            "Codex (plan: plus): 5h 2% (resets 22:41), weekly 52% (resets 2026-12-24 15:08), \
+             1 free full reset available (expires Dec 26)\n"
+        );
+        d.credits.available = 2;
+        d.credits.expires.push(t("2026-12-28T00:00:00Z"));
+        assert!(
+            render(&d, t(NOW), &msk())
+                .contains("2 free full resets available (next expires Dec 26)")
+        );
+        d.credits = Credits::default();
+        assert!(!render(&d, t(NOW), &msk()).contains("free full reset"));
+    }
+
+    #[test]
+    fn credits_expiring_within_48_hours_alert_once_per_expiry() {
+        let mut d = data(2.0, 52.0, None);
+        d.credits = Credits {
+            available: 2,
+            expires: vec![t("2026-12-20T20:00:00Z"), t("2026-12-30T00:00:00Z")],
+        };
+        let got = expiring_credits(&d, t(NOW), &msk());
+        assert_eq!(
+            got.len(),
+            1,
+            "only the credit expiring within 48 h: {got:?}"
+        );
+        assert_eq!(
+            got[0].0,
+            format!(
+                "alert:codex-credit:{}",
+                t("2026-12-20T20:00:00Z").timestamp()
+            )
+        );
+        assert_eq!(
+            got[0].1,
+            "Codex: your free rate-limit reset expires Sun 23:00 — use it or lose it."
+        );
+        // The key is the expiry time: no credit id exists anywhere.
+        assert!(!got[0].0.contains("credit-made-up"));
+        // Already expired, or none available: nothing.
+        assert!(expiring_credits(&d, t("2026-12-20T21:00:00Z"), &msk()).is_empty());
+        d.credits.available = 0;
+        assert!(expiring_credits(&d, t(NOW), &msk()).is_empty());
     }
 
     #[test]

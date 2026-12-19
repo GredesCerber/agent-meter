@@ -431,6 +431,14 @@ impl Store {
         Ok(())
     }
 
+    /// Remove a key; returns whether it existed.
+    pub fn delete_meta(&self, key: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(n > 0)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
