@@ -14,7 +14,7 @@
 | Источник | Что | Откуда данные |
 |---|---|---|
 | GitHub Actions | Расход за платёжный цикл по репозиториям, в долларах и минутах Linux | GitHub REST API (время job'ов или API биллинга с токеном «Plan: read») |
-| Claude Code | Использование 5-часового и 7-дневного лимитов | Снимки, которые пишет ваш statusline |
+| Claude Code | Использование 5-часового и 7-дневного лимитов, с оповещениями | JSONL-файл, в который дописывает ваш statusline (см. [Подключение лимитов Claude Code](#подключение-лимитов-claude-code)) |
 | Codex | Использование 5-часового и недельного лимитов, с оповещениями | `~/.codex/sessions/**/*.jsonl` (или `$CODEX_HOME/sessions`), читаются инкрементально, только на чтение |
 | Google Antigravity | Квота (по каждому лимиту, с оповещениями) и активность по дням (разговоры, шаги агента) | Квота: официальная команда `agy usage --json` (Antigravity CLI 1.5.22 или новее, установлена и выполнен вход). Активность: `~/.gemini/antigravity/conversation_summaries.db`, открывается только на чтение; названия и пути не читаются |
 
@@ -35,8 +35,8 @@
 
 ```
 agent-meter collect [--notify]            # собрать свежие данные из всех источников; --notify показывает уведомление Windows
-agent-meter collect --source codex        # только некоторые источники (github, codex, antigravity; можно повторять)
-agent-meter status                        # разделы GitHub, Codex и Antigravity, прогноз и код выхода
+agent-meter collect --source codex        # только некоторые источники (github, codex, antigravity, claude; можно повторять)
+agent-meter status                        # разделы GitHub, Codex, Antigravity и Claude Code, прогноз и код выхода
 agent-meter schedule install [--every N]  # запускать `collect --notify` каждые N минут (по умолчанию 60, минимум 15)
 agent-meter schedule remove               # удалить задачу из планировщика
 agent-meter schedule status               # показать задачу планировщика
@@ -56,6 +56,55 @@ agent-meter report -o out.html            # HTML-отчёт с графикам�
 **Где лежат данные:** `~/.agent-meter/agent-meter.db` (SQLite). Путь можно поменять флагом `--db <файл>` или переменной окружения `AGENT_METER_DB`.
 
 **Оповещения:** с флагом `--notify` уведомление Windows появляется, когда уровень источника растёт (норма, предупреждение, критический), один раз на каждый уровень за платёжный цикл (для Codex за недельное окно; GitHub и Codex отслеживаются отдельно), а пока уровень остаётся предупреждением или критическим, напоминание приходит раз в 24 часа. Новый платёжный цикл начинается с чистого листа. `schedule install` создаёт задачу в Планировщике заданий: она запускается, только пока вы вошли в систему, и без видимого окна; флаг `--dry-run` покажет точную команду `schtasks` до установки. Ставьте её из постоянного места (`cargo install --path .`), а не из `target/`. На других системах запускайте `agent-meter collect --notify` через cron.
+
+## Подключение лимитов Claude Code
+
+Claude Code передаёт лимиты тарифа (использование за 5 часов и за 7 дней) только команде statusline, поэтому agent-meter читает небольшой файл, в который дописывает ваш statusline: `~/.agent-meter/claude-limits.jsonl` (путь можно поменять переменной окружения `AGENT_METER_CLAUDE_LIMITS`). Формат стабилен и считается контрактом: один JSON-объект на строку.
+
+```json
+{"ts":"2026-12-20T01:02:03.456Z","five_hour":{"used_percentage":12.5,"resets_at":null},"seven_day":{"used_percentage":40,"resets_at":null}}
+```
+
+- `ts` (обязательно): когда сняты цифры, время ISO 8601 в UTC.
+- `five_hour`, `seven_day`: любое из окон может отсутствовать или быть `null`. `used_percentage` это число от 0; окно без него игнорируется.
+- `resets_at`: необязательно; подойдёт отсутствие, `null`, unix-секунды или строка ISO 8601. Если время сброса неизвестно, окно считается действующим, только пока его видели не раньше, чем длится само окно (5 часов, 7 дней).
+- Некорректные строки пропускаются (их число выводит `collect`) и никогда не ломают сбор. Дописывайте строки целиком; недописанная последняя строка подхватится при следующем запуске.
+
+Пишите строку, когда цифры изменились, и не реже чем раз в 5 минут. Минимальный statusline на Node, обёрнутый в try/catch, чтобы никогда не ломать строку состояния:
+
+```js
+// statusline.js: Claude Code runs it and passes JSON on stdin (rate_limits holds the plan limits).
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const FILE = process.env.AGENT_METER_CLAUDE_LIMITS ||
+  path.join(os.homedir(), '.agent-meter', 'claude-limits.jsonl');
+const EVERY_MS = 5 * 60 * 1000;
+let input = '';
+process.stdin.on('data', (c) => (input += c));
+process.stdin.on('end', () => {
+  try {
+    const rl = JSON.parse(input).rate_limits || {};
+    const pick = (w) => (w ? { used_percentage: w.used_percentage, resets_at: w.resets_at ?? null } : undefined);
+    const rec = { five_hour: pick(rl.five_hour), seven_day: pick(rl.seven_day) };
+    const key = JSON.stringify(rec);
+    const marker = path.join(os.tmpdir(), 'agent-meter-claude-last.json');
+    let last = {};
+    try { last = JSON.parse(fs.readFileSync(marker, 'utf8')); } catch {}
+    if (rec.five_hour || rec.seven_day) {
+      if (last.key !== key || Date.now() - last.at > EVERY_MS) {
+        fs.mkdirSync(path.dirname(FILE), { recursive: true });
+        fs.appendFileSync(FILE, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n');
+        fs.writeFileSync(marker, JSON.stringify({ key, at: Date.now() }));
+      }
+    }
+  } catch {} // never break the statusline
+  // ...print your normal statusline text here
+});
+```
+
+`agent-meter collect --source claude` читает файл инкрементально; `status` показывает `Claude Code: 5h 12% (resets 03:00), 7d 40% (resets 2026-12-24 10:00)` и «last seen», если данным больше 6 часов. Если файла нет, выводится `Claude Code: no data yet (statusline tap not installed; see README)`, и это не ошибка. Оповещение: предупреждение, когда действующее 7-дневное окно достигает 80%, критическое, когда любое действующее окно достигает 100% (одно 5-часовое окно предупреждение не вызывает).
 
 ## Сборка
 

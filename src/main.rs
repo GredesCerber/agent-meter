@@ -7,10 +7,12 @@ mod agy;
 mod alert;
 mod antigravity;
 mod billing;
+mod claude;
 mod codex;
 mod collect;
 mod forecast;
 mod github;
+mod jsonl;
 mod notify;
 mod schedule;
 mod secret;
@@ -51,16 +53,23 @@ enum Source {
     Github,
     Codex,
     Antigravity,
+    Claude,
 }
 
 impl Source {
-    const ALL: [Source; 3] = [Source::Github, Source::Codex, Source::Antigravity];
+    const ALL: [Source; 4] = [
+        Source::Github,
+        Source::Codex,
+        Source::Antigravity,
+        Source::Claude,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Source::Github => "github",
             Source::Codex => "codex",
             Source::Antigravity => "antigravity",
+            Source::Claude => "claude",
         }
     }
 }
@@ -173,6 +182,7 @@ fn run_collect(store: &Store, sources: &[Source]) -> bool {
             Source::Github => collect_github(store),
             Source::Codex => collect_codex(store),
             Source::Antigravity => collect_antigravity(store),
+            Source::Claude => collect_claude(store),
         };
         if let Err(e) = result {
             all_ok = false;
@@ -231,6 +241,31 @@ fn collect_codex(store: &Store) -> Result<()> {
             "agent-meter: warning: {} Codex session files could not be read",
             s.files_failed
         );
+    }
+    Ok(())
+}
+
+fn collect_claude(store: &Store) -> Result<()> {
+    let now = Utc::now();
+    let path = claude::limits_path().context("cannot determine the home directory")?;
+    match claude::collect(store, &path, now)? {
+        claude::Outcome::NoFile => println!("{}", claude::NO_DATA),
+        claude::Outcome::Collected(s) => {
+            collect::set_collected(store, claude::SOURCE, now)?;
+            println!(
+                "Collected Claude Code limits: {} events, {} new snapshots ({} stored)",
+                s.events,
+                s.rows_stored,
+                store.snapshot_count(claude::SOURCE)?
+            );
+            if s.malformed > 0 {
+                eprintln!(
+                    "agent-meter: warning: {} malformed lines skipped in {}",
+                    s.malformed,
+                    path.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -305,6 +340,7 @@ struct StatusData {
     codex: Option<codex::CodexData>,
     codex_collected: bool,
     antigravity: Option<antigravity::AntigravityData>,
+    claude: Option<claude::ClaudeData>,
 }
 
 impl StatusData {
@@ -323,6 +359,7 @@ impl StatusData {
             codex: codex::load(store)?,
             codex_collected: collect::get_collected(store, codex::SOURCE)?.is_some(),
             antigravity: antigravity::load(store, now.with_timezone(&Local).date_naive())?,
+            claude: claude::load(store)?,
         })
     }
 
@@ -346,7 +383,7 @@ fn run_status(store: &Store) -> Result<u8> {
     Ok(code)
 }
 
-/// GitHub, then Codex, then Antigravity. The exit code is the worst level
+/// GitHub, Codex, Antigravity, then Claude Code. The exit code is the worst level
 /// across sources; 1 when no source has any data.
 fn render_status<Tz: TimeZone>(data: &StatusData, tz: &Tz) -> (String, u8)
 where
@@ -372,6 +409,14 @@ where
         sections.push(antigravity::render(a, data.now, tz));
         code = code.max(forecast::level_code(antigravity::level(a, data.now)));
         any_data |= a.has_data();
+    }
+    if let Some(c) = &data.claude {
+        sections.push(claude::render(c, data.now, tz));
+        code = code.max(forecast::level_code(claude::level(c, data.now)));
+        any_data = true;
+    } else if any_data {
+        // Not an error and not a threshold: the tap simply is not set up.
+        sections.push(format!("{}\n", claude::NO_DATA));
     }
     if !any_data {
         return (
@@ -439,6 +484,23 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
             eprintln!("agent-meter: error: antigravity alert: {e:#}");
         }
     }
+    if sources.contains(&Source::Claude)
+        && let Some(c) = &data.claude
+    {
+        let today = data.now.with_timezone(&Local).date_naive();
+        if let Err(e) = alert::apply_keyed(
+            store,
+            notifier,
+            alert::CLAUDE_STATE_KEY,
+            alert::CLAUDE_TITLE,
+            claude::level(c, data.now),
+            &|level| claude::alert_body(c, level, data.now, &Local),
+            claude::cycle_start(c, today),
+            data.now,
+        ) {
+            eprintln!("agent-meter: error: claude alert: {e:#}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -481,7 +543,12 @@ mod tests {
             selected_sources(&source),
             vec![Source::Codex, Source::Antigravity]
         );
-        assert!(Cli::try_parse_from(["agent-meter", "collect", "--source", "claude"]).is_err());
+        assert!(Cli::try_parse_from(["agent-meter", "collect", "--source", "gemini"]).is_err());
+        let claude = Cli::try_parse_from(["agent-meter", "collect", "--source", "claude"]).unwrap();
+        let Command::Collect { source, .. } = claude.command else {
+            panic!("not collect");
+        };
+        assert_eq!(selected_sources(&source), vec![Source::Claude]);
     }
 
     fn empty_data(now: &str) -> StatusData {
@@ -497,6 +564,7 @@ mod tests {
             codex: None,
             codex_collected: false,
             antigravity: None,
+            claude: None,
         }
     }
 
@@ -594,6 +662,46 @@ mod tests {
         assert_eq!(render_status(&data, &Utc).1, 2);
         data.antigravity.as_mut().unwrap().quota = Some(quota(100.0));
         assert_eq!(render_status(&data, &Utc).1, 3);
+    }
+
+    #[test]
+    fn claude_section_in_status() {
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.codex = Some(codex_data(10.0));
+        // No tap: a neutral line, the exit code is unchanged.
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        assert!(text.ends_with(&format!("{}\n", claude::NO_DATA)), "{text}");
+        // Only the missing tap: still "no data yet" overall.
+        assert_eq!(
+            render_status(&empty_data("2026-12-19T18:00:00Z"), &Utc).1,
+            1
+        );
+
+        let claude_data = |seven: f64| claude::ClaudeData {
+            last_seen: Some("2026-12-19T17:50:00Z".parse().unwrap()),
+            windows: vec![claude::WindowState {
+                window: "7d".into(),
+                used_pct: seven,
+                resets_at: Some("2026-12-24T07:00:00Z".parse().unwrap()),
+                seen: "2026-12-19T17:50:00Z".parse().unwrap(),
+            }],
+        };
+        data.claude = Some(claude_data(40.0));
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Claude Code: 7d 40% (resets 2026-12-24 07:00)"),
+            "{text}"
+        );
+        data.claude = Some(claude_data(85.0));
+        assert_eq!(render_status(&data, &Utc).1, 2);
+        data.claude = Some(claude_data(100.0));
+        assert_eq!(render_status(&data, &Utc).1, 3);
+        // Claude data alone is data.
+        let mut only = empty_data("2026-12-19T18:00:00Z");
+        only.claude = Some(claude_data(40.0));
+        assert_eq!(render_status(&only, &Utc).1, 0);
     }
 
     #[test]

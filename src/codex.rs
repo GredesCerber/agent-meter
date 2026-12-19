@@ -7,18 +7,16 @@
 //! Nothing here ever writes to the Codex folder or touches `auth.json`.
 
 use std::fmt::Display;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::forecast::Level;
+use crate::jsonl;
 use crate::status::age;
-use crate::store::{FileCursor, Snapshot, Store};
+use crate::store::{FileCursor, Store};
 
 pub const SOURCE: &str = "codex";
 /// Meta key holding the newest observation (`Latest`, JSON).
@@ -136,38 +134,13 @@ pub fn parse_line(line: &str) -> Option<Event> {
 
 /// Where to start reading a file: `None` to skip it, else a byte offset.
 pub fn plan_read(prev: Option<FileCursor>, size: i64, mtime_ms: i64, now_ms: i64) -> Option<i64> {
-    match prev {
-        None => {
-            let age_ms = now_ms.saturating_sub(mtime_ms);
-            (age_ms <= Duration::days(FIRST_RUN_DAYS).num_milliseconds()).then_some(0)
-        }
-        Some(c) if c.size == size && c.mtime == mtime_ms => None,
-        // The file shrank: it was rewritten, read it again from the start.
-        Some(c) if size < c.size || size < c.offset => Some(0),
-        Some(c) => Some(c.offset),
-    }
+    jsonl::plan_read(prev, size, mtime_ms, now_ms, FIRST_RUN_DAYS)
 }
 
 /// Events from the complete lines after `start`, and the offset after the
 /// last complete line (a half-written last line is left for the next run).
 fn read_events(path: &Path, start: i64) -> Result<(Vec<Event>, i64)> {
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(start as u64))?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut buf = Vec::new();
-    let mut offset = start;
-    let mut events = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 || buf.last() != Some(&b'\n') {
-            break;
-        }
-        offset += n as i64;
-        if let Some(ev) = parse_line(&String::from_utf8_lossy(&buf)) {
-            events.push(ev);
-        }
-    }
+    let (events, offset, _) = jsonl::read_lines(path, start, parse_line)?;
     Ok((events, offset))
 }
 
@@ -212,39 +185,21 @@ pub struct Latest {
     pub reached: Option<String>,
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 /// Store the events: a snapshot only when a window's value or reset time
 /// differs from the stored snapshot just before it. Returns rows added.
 fn store_events(store: &Store, events: &mut [Event]) -> Result<usize> {
     events.sort_by_key(|e| e.observed_at);
     let mut added = 0;
     for ev in events.iter() {
-        let observed_at = ts(ev.observed_at);
         for w in &ev.windows {
-            let resets_at = w.resets_at.map(ts);
-            let prev = store.snapshot_before(SOURCE, &w.window, &observed_at)?;
-            let same = prev.is_some_and(|p| p.used_pct == w.used_pct && p.resets_at == resets_at);
-            if !same
-                && store.insert_snapshot(
-                    SOURCE,
-                    &Snapshot {
-                        window: w.window.clone(),
-                        observed_at: observed_at.clone(),
-                        used_pct: w.used_pct,
-                        resets_at,
-                    },
-                )?
-            {
+            if jsonl::store_if_changed(
+                store,
+                SOURCE,
+                &w.window,
+                ev.observed_at,
+                w.used_pct,
+                w.resets_at,
+            )? {
                 added += 1;
             }
         }
@@ -285,7 +240,7 @@ pub fn collect(store: &Store, sessions: &Path, now: DateTime<Utc>) -> Result<Sum
             summary.files_failed += 1;
             continue;
         };
-        let (size, mtime) = (meta.len() as i64, mtime_ms(&meta));
+        let (size, mtime) = (meta.len() as i64, jsonl::mtime_ms(&meta));
         let key = path.to_string_lossy().into_owned();
         let Some(start) = plan_read(store.get_cursor(&key)?, size, mtime, now_ms) else {
             continue;
