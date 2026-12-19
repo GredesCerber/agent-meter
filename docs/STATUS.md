@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-19, Claude
+Updated: 2026-12-20, Claude
 
 ## Goal
 Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code, Codex and Google Antigravity usage, forecasts when each budget runs out, and warns early.
@@ -54,9 +54,10 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 
 ## In progress
-- Step 2 (GitHub estimator, SQLite, forecast, `status`) - branch `feat/github-estimator`, Claude. Live check: the estimate matched the GitHub billing page within a few percent.
+- Nothing open.
 
 ## Done recently
+- 2026-12-19 Step 2: GitHub estimator, SQLite, forecast, `status` (PR #2). Live check: the estimate matched the GitHub billing page within a few percent.
 - 2026-12-19 Step 1: scaffold, CI, bilingual README (PR #1).
 
 ## Known limits of the GitHub estimator (fix later)
@@ -78,8 +79,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Merge the step 2 PR once CI is green.
-2. Step 3: scheduled `collect --notify` + Windows toast with dedup (registering the task needs the user's "да").
+1. Step 3: scheduled `collect --notify` + Windows toast with dedup (registering the task needs the user's "да").
 
 ## Gotchas
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.
