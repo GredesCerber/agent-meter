@@ -7,7 +7,29 @@ use crate::billing::{self, Prices};
 use crate::github::{GithubApi, Job};
 use crate::store::{JobRow, RunRow, Store};
 
+/// Legacy key from before per-source timestamps; still written and read for GitHub.
 pub const COLLECTED_AT_KEY: &str = "github_collected_at";
+
+/// Meta key holding when `source` was last collected successfully.
+pub fn collected_key(source: &str) -> String {
+    format!("collected_at:{source}")
+}
+
+pub fn set_collected(store: &Store, source: &str, at: DateTime<Utc>) -> Result<()> {
+    store.set_meta(
+        &collected_key(source),
+        &at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// When `source` was last collected; GitHub falls back to the legacy key.
+pub fn get_collected(store: &Store, source: &str) -> Result<Option<DateTime<Utc>>> {
+    let mut raw = store.get_meta(&collected_key(source))?;
+    if raw.is_none() && source == "github" {
+        raw = store.get_meta(COLLECTED_AT_KEY)?;
+    }
+    Ok(raw.and_then(|s| s.parse().ok()))
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -95,6 +117,7 @@ pub fn collect(
         );
     }
     store.set_meta(COLLECTED_AT_KEY, &seen_at)?;
+    set_collected(store, "github", now)?;
     Ok(summary)
 }
 
@@ -295,5 +318,23 @@ mod tests {
         let err = collect(&api, &store, since, &Prices::default(), now()).unwrap_err();
         assert!(format!("{err:#}").contains("all 2 private repos failed"));
         assert!(store.get_meta(COLLECTED_AT_KEY).unwrap().is_none());
+    }
+
+    #[test]
+    fn collected_at_is_per_source_with_legacy_github_fallback() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(get_collected(&store, "github").unwrap(), None);
+        store
+            .set_meta(COLLECTED_AT_KEY, "2026-12-18T10:00:00Z")
+            .unwrap();
+        assert_eq!(
+            get_collected(&store, "github").unwrap(),
+            Some(now() - chrono::Duration::hours(26))
+        );
+        // The legacy key is only github's.
+        assert_eq!(get_collected(&store, "codex").unwrap(), None);
+        set_collected(&store, "github", now()).unwrap();
+        assert_eq!(get_collected(&store, "github").unwrap(), Some(now()));
+        assert_eq!(collected_key("codex"), "collected_at:codex");
     }
 }

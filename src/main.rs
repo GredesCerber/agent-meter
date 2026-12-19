@@ -4,7 +4,9 @@
 //! arrive in later steps (see docs/STATUS.md).
 
 mod alert;
+mod antigravity;
 mod billing;
+mod codex;
 mod collect;
 mod forecast;
 mod github;
@@ -18,10 +20,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::Result;
-use chrono::{DateTime, Utc};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use clap::builder::RangedU64ValueParser;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::billing::Prices;
 use crate::github::GithubApi;
@@ -42,6 +44,34 @@ struct Cli {
     command: Command,
 }
 
+/// A place usage data is collected from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Source {
+    Github,
+    Codex,
+    Antigravity,
+}
+
+impl Source {
+    const ALL: [Source; 3] = [Source::Github, Source::Codex, Source::Antigravity];
+
+    fn name(self) -> &'static str {
+        match self {
+            Source::Github => "github",
+            Source::Codex => "codex",
+            Source::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// The sources selected with `--source`, or all of them when none was given.
+fn selected_sources(requested: &[Source]) -> Vec<Source> {
+    Source::ALL
+        .into_iter()
+        .filter(|s| requested.is_empty() || requested.contains(s))
+        .collect()
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fetch fresh usage from GitHub Actions, Codex and Claude Code into local history
@@ -49,6 +79,9 @@ enum Command {
         /// Show a desktop notification when a threshold is crossed
         #[arg(long)]
         notify: bool,
+        /// Collect only this source (repeatable); default: all
+        #[arg(long, value_enum)]
+        source: Vec<Source>,
     },
     /// Print current usage and forecasts; exits non-zero when a threshold is crossed
     Status,
@@ -108,13 +141,14 @@ fn run(cli: Cli) -> Result<u8> {
         Store::open(&path)
     };
     match cli.command {
-        Command::Collect { notify } => {
+        Command::Collect { notify, source } => {
             let store = open_store()?;
-            run_collect(&store)?;
+            let sources = selected_sources(&source);
+            let all_ok = run_collect(&store, &sources);
             if notify {
-                run_alerts(&store, notify::platform().as_ref())?;
+                run_alerts(&store, notify::platform().as_ref(), &sources);
             }
-            Ok(0)
+            Ok(if all_ok { 0 } else { 1 })
         }
         Command::Status => run_status(&open_store()?),
         Command::Report { .. } => {
@@ -129,7 +163,25 @@ fn run(cli: Cli) -> Result<u8> {
     }
 }
 
-fn run_collect(store: &Store) -> Result<()> {
+/// Collect every selected source; a failing source is reported on stderr and
+/// the others still run. Returns false when any source failed.
+fn run_collect(store: &Store, sources: &[Source]) -> bool {
+    let mut all_ok = true;
+    for source in sources {
+        let result = match source {
+            Source::Github => collect_github(store),
+            Source::Codex => collect_codex(store),
+            Source::Antigravity => collect_antigravity(store),
+        };
+        if let Err(e) = result {
+            all_ok = false;
+            eprintln!("agent-meter: error: {}: {e:#}", source.name());
+        }
+    }
+    all_ok
+}
+
+fn collect_github(store: &Store) -> Result<()> {
     let started = Instant::now();
     let now = Utc::now();
     let (cycle_start, _) = billing::cycle_for(now.date_naive());
@@ -158,6 +210,51 @@ fn run_collect(store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn collect_codex(store: &Store) -> Result<()> {
+    let started = Instant::now();
+    let now = Utc::now();
+    let dir = codex::sessions_dir().context("cannot determine the Codex folder")?;
+    let s = codex::collect(store, &dir, now)?;
+    collect::set_collected(store, codex::SOURCE, now)?;
+    println!(
+        "Collected Codex limits: {} of {} session files read, {} events, {} new snapshots ({} stored) in {:.1}s",
+        s.files_read,
+        s.files_total,
+        s.events,
+        s.rows_stored,
+        store.snapshot_count(codex::SOURCE)?,
+        started.elapsed().as_secs_f64()
+    );
+    if s.files_failed > 0 {
+        eprintln!(
+            "agent-meter: warning: {} Codex session files could not be read",
+            s.files_failed
+        );
+    }
+    Ok(())
+}
+
+fn collect_antigravity(store: &Store) -> Result<()> {
+    let now = Utc::now();
+    let db = antigravity::db_path().context("cannot determine the home directory")?;
+    match antigravity::collect(store, &db, now, &Local)? {
+        antigravity::Outcome::NotInstalled => println!("Antigravity: not installed, skipped"),
+        antigravity::Outcome::Unavailable(why) => {
+            eprintln!("agent-meter: warning: Antigravity data unavailable: {why}");
+        }
+        antigravity::Outcome::Collected {
+            conversations,
+            days,
+        } => {
+            collect::set_collected(store, antigravity::SOURCE, now)?;
+            println!(
+                "Collected Antigravity activity: {conversations} conversations, {days} active days"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Everything `status` and the alerts need, read from the store.
 struct StatusData {
     now: DateTime<Utc>,
@@ -168,6 +265,9 @@ struct StatusData {
     public_repos: i64,
     private_repos: i64,
     collected_at: Option<DateTime<Utc>>,
+    codex: Option<codex::CodexData>,
+    codex_collected: bool,
+    antigravity: Option<antigravity::AntigravityData>,
 }
 
 impl StatusData {
@@ -182,9 +282,10 @@ impl StatusData {
             daily: store.daily_costs(cycle_start, cycle_end)?,
             public_repos: store.repo_count(false)?,
             private_repos: store.repo_count(true)?,
-            collected_at: store
-                .get_meta(collect::COLLECTED_AT_KEY)?
-                .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+            collected_at: collect::get_collected(store, "github")?,
+            codex: codex::load(store)?,
+            codex_collected: collect::get_collected(store, codex::SOURCE)?.is_some(),
+            antigravity: antigravity::load(store, now.with_timezone(&Local).date_naive())?,
         })
     }
 
@@ -203,25 +304,86 @@ impl StatusData {
 }
 
 fn run_status(store: &Store) -> Result<u8> {
-    let data = StatusData::load(store)?;
-    let (text, code) = status::render(&data.input());
+    let (text, code) = render_status(&StatusData::load(store)?, &Local);
     print!("{text}");
     Ok(code)
 }
 
-fn run_alerts(store: &Store, notifier: &dyn notify::Notifier) -> Result<()> {
-    let data = StatusData::load(store)?;
-    if let Some(eval) = status::evaluate(&data.input()) {
-        alert::apply(
+/// GitHub, then Codex, then Antigravity. The exit code is the worst level
+/// across sources; 1 when no source has any data.
+fn render_status<Tz: TimeZone>(data: &StatusData, tz: &Tz) -> (String, u8)
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let mut sections: Vec<String> = Vec::new();
+    let mut code = 0;
+    let mut any_data = false;
+    if data.collected_at.is_some() {
+        let (text, c) = status::render(&data.input());
+        sections.push(text);
+        code = code.max(c);
+        any_data = true;
+    }
+    if let Some(c) = &data.codex {
+        sections.push(codex::render(c, data.now, tz));
+        code = code.max(forecast::level_code(codex::level(c, data.now)));
+        any_data = true;
+    } else if data.codex_collected {
+        sections.push("Codex: no rate-limit data found in the session logs\n".to_string());
+    }
+    if let Some(a) = &data.antigravity {
+        sections.push(antigravity::render(a));
+        any_data |= a.state == antigravity::State::Ok;
+    }
+    if !any_data {
+        return (
+            "No data yet: run `agent-meter collect` first.\n".to_string(),
+            1,
+        );
+    }
+    (sections.join("\n"), code)
+}
+
+/// Show toasts for the selected sources; problems are reported on stderr and
+/// never stop the other sources.
+fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]) {
+    let data = match StatusData::load(store) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("agent-meter: error: alerts: {e:#}");
+            return;
+        }
+    };
+    if sources.contains(&Source::Github)
+        && let Some(eval) = status::evaluate(&data.input())
+        && let Err(e) = alert::apply(
             store,
             notifier,
             eval.level,
             &eval.forecast,
             data.cycle_start,
             data.now,
-        )?;
+        )
+    {
+        eprintln!("agent-meter: error: github alert: {e:#}");
     }
-    Ok(())
+    if sources.contains(&Source::Codex)
+        && let Some(c) = &data.codex
+    {
+        let today = data.now.with_timezone(&Local).date_naive();
+        if let Err(e) = alert::apply_keyed(
+            store,
+            notifier,
+            alert::CODEX_STATE_KEY,
+            alert::CODEX_TITLE,
+            codex::level(c, data.now),
+            &|level| codex::alert_body(c, level, data.now, &Local),
+            codex::cycle_start(c, today),
+            data.now,
+        ) {
+            eprintln!("agent-meter: error: codex alert: {e:#}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,7 +399,112 @@ mod tests {
     #[test]
     fn parses_collect_with_notify() {
         let cli = Cli::try_parse_from(["agent-meter", "collect", "--notify"]).unwrap();
-        assert!(matches!(cli.command, Command::Collect { notify: true }));
+        assert!(matches!(cli.command, Command::Collect { notify: true, .. }));
+    }
+
+    #[test]
+    fn collect_sources_are_repeatable_and_default_to_all() {
+        let all = Cli::try_parse_from(["agent-meter", "collect"]).unwrap();
+        let Command::Collect { source, .. } = all.command else {
+            panic!("not collect");
+        };
+        assert_eq!(selected_sources(&source), Source::ALL.to_vec());
+
+        let two = Cli::try_parse_from([
+            "agent-meter",
+            "collect",
+            "--source",
+            "codex",
+            "--source",
+            "antigravity",
+        ])
+        .unwrap();
+        let Command::Collect { source, .. } = two.command else {
+            panic!("not collect");
+        };
+        assert_eq!(
+            selected_sources(&source),
+            vec![Source::Codex, Source::Antigravity]
+        );
+        assert!(Cli::try_parse_from(["agent-meter", "collect", "--source", "claude"]).is_err());
+    }
+
+    fn empty_data(now: &str) -> StatusData {
+        StatusData {
+            now: now.parse().unwrap(),
+            cycle_start: "2026-12-01".parse().unwrap(),
+            cycle_end: "2027-01-01".parse().unwrap(),
+            repo_costs: vec![],
+            daily: vec![],
+            public_repos: 0,
+            private_repos: 0,
+            collected_at: None,
+            codex: None,
+            codex_collected: false,
+            antigravity: None,
+        }
+    }
+
+    fn codex_data(weekly: f64) -> codex::CodexData {
+        codex::CodexData {
+            plan: Some("plus".into()),
+            reached: None,
+            last_seen: Some("2026-12-19T17:00:00Z".parse().unwrap()),
+            windows: vec![codex::WindowState {
+                window: "weekly".into(),
+                used_pct: weekly,
+                resets_at: Some("2026-12-24T12:08:00Z".parse().unwrap()),
+            }],
+        }
+    }
+
+    #[test]
+    fn status_without_any_data_exits_1() {
+        let (text, code) = render_status(&empty_data("2026-12-19T18:00:00Z"), &Utc);
+        assert_eq!(code, 1);
+        assert!(text.contains("agent-meter collect"));
+        // "Not installed" is not data either.
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.antigravity = Some(antigravity::AntigravityData {
+            state: antigravity::State::NotInstalled,
+            today: "2026-12-19".parse().unwrap(),
+            days: vec![],
+        });
+        assert_eq!(render_status(&data, &Utc).1, 1);
+    }
+
+    #[test]
+    fn status_exit_code_is_the_worst_level() {
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.codex = Some(codex_data(52.0));
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        assert!(text.starts_with("Codex (plan: plus): weekly 52%"), "{text}");
+
+        data.codex = Some(codex_data(84.0));
+        assert_eq!(render_status(&data, &Utc).1, 2);
+        data.codex = Some(codex_data(100.0));
+        assert_eq!(render_status(&data, &Utc).1, 3);
+    }
+
+    #[test]
+    fn status_orders_sections_github_codex_antigravity() {
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.collected_at = Some("2026-12-19T17:50:00Z".parse().unwrap());
+        data.codex = Some(codex_data(10.0));
+        data.antigravity = Some(antigravity::AntigravityData {
+            state: antigravity::State::Ok,
+            today: "2026-12-19".parse().unwrap(),
+            days: vec![("2026-12-19".parse().unwrap(), 2, 14)],
+        });
+        let (text, code) = render_status(&data, &Utc);
+        assert_eq!(code, 0);
+        let (g, c, a) = (
+            text.find("GitHub Actions").unwrap(),
+            text.find("Codex (plan").unwrap(),
+            text.find("Antigravity: today 2 conversations").unwrap(),
+        );
+        assert!(g < c && c < a, "{text}");
     }
 
     #[test]
