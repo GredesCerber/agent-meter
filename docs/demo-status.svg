@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="488" viewBox="0 0 900 488" role="img" aria-label="agent-meter status, demo data">
+<rect width="900" height="488" rx="10" fill="#0d1117"/>
+<path d="M0 36V10a10 10 0 0 1 10-10H890a10 10 0 0 1 10 10V36z" fill="#161b22"/>
+<circle cx="22" cy="18" r="6" fill="#ff5f56"/>
+<circle cx="42" cy="18" r="6" fill="#ffbd2e"/>
+<circle cx="62" cy="18" r="6" fill="#27c93f"/>
+<text x="450" y="22" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12" fill="#8b949e" text-anchor="middle">agent-meter (demo data)</text>
+<g font-family="'DejaVu Sans Mono', Consolas, Menlo, monospace" font-size="11" xml:space="preserve" style="white-space:pre">
+<text x="24" y="64" fill="#c9d1d9"><tspan fill="#7ee787">$</tspan> agent-meter status</text>
+<text x="24" y="81" fill="#c9d1d9">GitHub Actions, billing cycle 2026-12-01 to 2026-12-31 (UTC)</text>
+<text x="24" y="98" fill="#8b949e">Estimate from job timings; GitHub&apos;s billing page is authoritative.</text>
+<text x="24" y="132" fill="#c9d1d9">Private repos with usage (3 scanned, Linux-equivalent minutes):</text>
+<text x="24" y="149" fill="#c9d1d9">  acme/web-app                                900 min  $  5.40   60.0%</text>
+<text x="24" y="166" fill="#c9d1d9">  acme/api                                    450 min  $  2.70   30.0%</text>
+<text x="24" y="183" fill="#c9d1d9">  acme/docs-site                              150 min  $  0.90   10.0%</text>
+<text x="24" y="200" fill="#c9d1d9">  3 public repos: free</text>
+<text x="24" y="234" fill="#c9d1d9">Total: $9.00 of $12.00 (75.0%) ≈ 1500 of 2000 Linux-min</text>
+<text x="24" y="251" fill="#c9d1d9">Forecast at the last 7 days&apos; pace ($0.77/day): $18.26 by end of cycle (152%); 80% on 2026-12-20, 100% on 2026-12-23</text>
+<text x="24" y="268" fill="#8b949e">At the month-to-date pace ($0.47/day): $14.68 by end of cycle</text>
+<text x="24" y="285" fill="#8b949e">Collected 10 min ago</text>
+<text x="24" y="302" fill="#e3b341">WARNING: over 80% used or projected to run out this cycle.</text>
+<text x="24" y="336" fill="#7ee787">Codex (plan: plus): 5h 30% (resets 22:00), weekly 57% (resets 2026-12-24 12:00), 1 free full reset available (expires Dec 26)</text>
+<text x="24" y="353" fill="#8b949e">Codex tokens: today 400k · 7 days 3.1M</text>
+<text x="24" y="387" fill="#7ee787">Antigravity: today 3 conversations / 40 agent steps; last 7 days 10 conversations / 135 agent steps</text>
+<text x="24" y="404" fill="#7ee787">Antigravity quota: Gemini Models weekly 24% used (resets 2026-12-21 21:00)</text>
+<text x="24" y="438" fill="#7ee787">Claude Code: session 52% (resets 21:00), week 48% (resets Dec 24 07:00), Fable week 13%</text>
+<text x="24" y="455" fill="#8b949e">Claude Code tokens: today 1.2M · 7 days 9.8M (opus 61%, sonnet 31%, haiku 8%)</text>
+</g>
+</svg>

@@ -5,11 +5,31 @@
 
 **Know before you hit the limit.**
 
+![agent-meter status](docs/demo-status.svg)
+
+*Demo data*
+
 AI coding agents run into rolling usage limits at the worst moment, and the free GitHub Actions minutes are gone by the 19th. agent-meter is a small local tool that shows your live Claude Code, Codex and Antigravity limits, forecasts when the GitHub Actions budget will run out, and sends a Windows toast while there is still time to react.
 
 It spends **zero tokens**. Every source is read from something that never calls a model (see [Why it costs nothing](#why-it-costs-nothing)). It is about now and what comes next: weekly history is the job of another tool.
 
-> Status: early development. The plan and progress are in [docs/STATUS.md](docs/STATUS.md).
+## Install
+
+Download the zip (Windows) or tar.gz (Linux) for the latest version from the [Releases page](https://github.com/GredesCerber/agent-meter/releases) and put `agent-meter` on your `PATH`. Or build it from source:
+
+```
+cargo install --git https://github.com/GredesCerber/agent-meter --locked
+```
+
+Then:
+
+```
+agent-meter collect           # fetch fresh data from all sources
+agent-meter status            # show limits, forecasts and the exit code
+agent-meter schedule install  # collect and alert automatically (Windows)
+```
+
+The Windows exe is not code-signed, so SmartScreen may warn the first time you run it. Each release lists SHA-256 checksums next to the files. The plan and progress are in [docs/STATUS.md](docs/STATUS.md).
 
 ## What it tracks
 

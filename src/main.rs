@@ -10,6 +10,7 @@ mod claude;
 mod codex;
 mod codex_rpc;
 mod collect;
+mod demo;
 mod forecast;
 mod github;
 mod jsonl;
@@ -44,6 +45,10 @@ struct Cli {
     /// SQLite database file. Defaults to $AGENT_METER_DB, then ~/.agent-meter/agent-meter.db.
     #[arg(long, global = true, value_name = "FILE")]
     db: Option<PathBuf>,
+
+    /// Render `status` from made-up sample data (used for the README picture).
+    #[arg(long, hide = true, global = true)]
+    demo: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -162,6 +167,15 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    if cli.demo {
+        anyhow::ensure!(
+            matches!(cli.command, Command::Status),
+            "--demo only works with `status`"
+        );
+        let (text, code) = demo::render();
+        print!("{text}");
+        return Ok(code);
+    }
     let open_store = || -> Result<Store> {
         let path = store::resolve_db_path(cli.db.clone(), std::env::var_os("AGENT_METER_DB"))?;
         Store::open(&path)
