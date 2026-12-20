@@ -99,7 +99,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Ask the agent-config session to remove the now-unused statusline tap.
+1. (done 2026-12-20: the agent-config session removed the statusline tap, agent-config commit b33ab93)
 2. After v0.1.0: open questions from the known-limits lists above.
 
 ## Gotchas
