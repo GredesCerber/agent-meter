@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-20 Released v0.1.0: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0 (Windows zip + Linux tar.gz with sha256; the downloaded Windows exe was checked: checksum matches, `--version` 0.1.0, `status --demo` exit 2). The laptop runs 0.1.0 from `~/.agent-meter`.
 - 2026-12-20 Release prep v0.1.0: hidden `status --demo` (made-up data), `docs/demo-status.svg` (regenerate: `cargo test regenerate_demo_svg -- --ignored`), CHANGELOG, `release.yml` (tag `v*` -> Windows zip + Linux tar.gz + sha256 on the GitHub release).
 - 2026-12-20 Token totals (today / 7 days, model shares) for Claude Code (transcripts, deduped by message id) and Codex (session logs: input - cached + output), sources `claude-tokens` / `codex-tokens`; cache reads stored but not in the headline.
 - 2026-12-20 Narrowed to live limits and alerts: Claude Code via `claude -p /usage` (no session persistence, no tools/MCP, haiku, cost guard that disables the source if it ever reaches the model), Codex via the official app-server `account/rateLimits/read` (session logs as fallback) incl. free reset credits, `report` removed.
