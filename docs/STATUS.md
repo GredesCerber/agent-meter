@@ -57,7 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
-- 2026-12-21 Dependency hardening (practices review, plan approved by the user): Rust pinned to 1.100.1; `.cargo/config.toml` `[registry] global-min-publish-age = "3 days"` (respected from Cargo 1.100; checked: a fresh resolve skips smallvec 1.16.7, published 45 h earlier); `deny.toml` + cargo-deny in CI via `scripts/ci.sh` (Linux job; covers the Windows target too); release profile `panic = "abort"`; `scripts/check.ps1` fast check for the Stop hook.
+- 2026-12-21 Dependency hardening (practices review, plan approved by the user): Rust pinned to 1.100.1; `.cargo/config.toml` `[registry] global-min-publish-age = "3 days"` (respected from Cargo 1.100; checked: a fresh resolve skips smallvec 1.16.7, published 45 h earlier); `deny.toml` + cargo-deny in CI via `scripts/ci.sh` (Linux job; covers the Windows target too); release profile `panic = "abort"`; `scripts/check.ps1` fast check for the Stop hook. GitHub Actions pinned by commit SHA. Full CI passed locally in WSL (ci-wsl.ps1, commit e445fce: fmt, clippy, 158 tests, cargo-deny) before the push.
 - 2026-12-20 Released v0.1.0: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0 (Windows zip + Linux tar.gz with sha256; the downloaded Windows exe was checked: checksum matches, `--version` 0.1.0, `status --demo` exit 2). The laptop runs 0.1.0 from `~/.agent-meter`.
 - 2026-12-20 Release prep v0.1.0: hidden `status --demo` (made-up data), `docs/demo-status.svg` (regenerate: `cargo test regenerate_demo_svg -- --ignored`), CHANGELOG, `release.yml` (tag `v*` -> Windows zip + Linux tar.gz + sha256 on the GitHub release).
 - 2026-12-20 Token totals (today / 7 days, model shares) for Claude Code (transcripts, deduped by message id) and Codex (session logs: input - cached + output), sources `claude-tokens` / `codex-tokens`; cache reads stored but not in the headline.
@@ -110,5 +110,6 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 2. After v0.1.0: open questions from the known-limits lists above.
 
 ## Gotchas
+- Local CI in WSL needs (one-time, done 2026-12-21): `build-essential` and `pkg-config` (apt, as root), rustup in `~/.cargo` (installed without editing the shell profile; `scripts/ci.sh` adds `~/.cargo/bin` to PATH) and `cargo install --locked cargo-deny`.
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.
 - `gh api` in Git Bash: omit the leading slash in the endpoint, or Git Bash rewrites it into a Windows path.
