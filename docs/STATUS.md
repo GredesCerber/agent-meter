@@ -110,6 +110,6 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 2. After v0.1.0: open questions from the known-limits lists above.
 
 ## Gotchas
-- Local CI in WSL needs (one-time, done 2026-12-21): `build-essential` and `pkg-config` (apt, as root), rustup in `~/.cargo` (installed without editing the shell profile; `scripts/ci.sh` adds `~/.cargo/bin` to PATH) and `cargo install --locked cargo-deny`.
+- Local CI in WSL: system packages and rustup come from the agent setup's `wsl-setup.ps1` (no sudo password needed); `ci-wsl.ps1` sources `~/.cargo/env`. Project-specific extra: `cargo install --locked cargo-deny` (done 2026-12-21). `scripts/ci.sh` must not call sudo.
 - Build from PowerShell, not Git Bash: Git Bash's coreutils `link` shadows the MSVC `link.exe`.
 - `gh api` in Git Bash: omit the leading slash in the endpoint, or Git Bash rewrites it into a Windows path.
