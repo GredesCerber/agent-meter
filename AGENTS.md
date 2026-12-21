@@ -4,7 +4,8 @@ Live limits and early alerts for AI coding agents: Claude Code, Codex and Google
 
 ## Run and test
 - Build/run: `cargo run -- <collect|status|enable|schedule>`; test: `cargo test`; lint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`. All must be green before a push (CI runs them on Ubuntu and Windows).
-- Runtime: Rust 1.99, pinned in `rust-toolchain.toml`.
+- Runtime: Rust 1.100.1, pinned in `rust-toolchain.toml` (needed for `global-min-publish-age` in `.cargo/config.toml`).
+- Fast check: `pwsh -File scripts/check.ps1` (fmt, clippy, tests; the Stop hook runs it; changing it needs the user's "да"). Full CI: `scripts/ci.sh` (adds `cargo deny check`); locally in WSL via the agent setup's `ci-wsl.ps1`. Before any dependency change run `cargo deny check`.
 - Installed copy: `cargo install --path . --root ~/.agent-meter --locked --force` (the hourly task runs `~/.agent-meter/bin/agent-meter.exe`; reinstall after merging changes). Data: `~/.agent-meter/agent-meter.db`.
 - On this laptop run cargo from PowerShell, not Git Bash (Git Bash's `link` shadows the MSVC linker).
 

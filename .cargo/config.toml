@@ -1,0 +1,5 @@
+# Supply-chain hygiene: ignore crate versions published less than 3 days ago when
+# resolving new dependencies (versions already in Cargo.lock are kept).
+# Respected by Cargo 1.100+ (the toolchain is pinned in rust-toolchain.toml).
+[registry]
+global-min-publish-age = "3 days"

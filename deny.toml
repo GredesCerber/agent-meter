@@ -1,0 +1,50 @@
+# cargo-deny: licenses, sources and RustSec advisories for every dependency.
+# Run: cargo deny check   (CI runs it through scripts/ci.sh)
+
+[graph]
+# The two targets agent-meter is built and released for.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# RustSec advisory database: vulnerabilities always fail; unmaintained and
+# unsound crates fail when we depend on them directly.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # chrono is unmaintained (no vulnerability, no safe upgrade). It is used across most
+    # modules; migrating to jiff is tracked in docs/STATUS.md. Re-check this entry then.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff tracked in docs/STATUS.md" },
+]
+
+[licenses]
+# Permissive licenses compatible with agent-meter's MIT license.
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+exceptions = [
+    # MPL-2.0 is file-level copyleft: using the crate unmodified is compatible with MIT.
+    # Pulled in by directories -> dirs-sys -> option-ext.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+]
+
+[bans]
+# Several versions of foundational crates (windows-sys and friends) are normal.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io; no git or other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

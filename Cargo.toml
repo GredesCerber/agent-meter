@@ -2,7 +2,7 @@
 name = "agent-meter"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Know before you hit the limit: live Claude Code, Codex and Antigravity limits and a GitHub Actions run-out forecast, with Windows alerts and zero tokens spent"
 license = "MIT"
 repository = "https://github.com/GredesCerber/agent-meter"
@@ -24,6 +24,8 @@ ureq = { version = "3.6", features = ["json"] }
 lto = true
 codegen-units = 1
 strip = true
+# No code relies on unwinding (no catch_unwind); abort keeps the binary smaller.
+panic = "abort"
 
 [target."cfg(windows)".dependencies]
 tauri-winrt-notification = "0.8"
