@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-20, Claude
+Updated: 2026-12-21, Claude
 
 ## Goal
 Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code, Codex and Google Antigravity usage, forecasts when each budget runs out, and warns early.
@@ -57,6 +57,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Nothing open.
 
 ## Done recently
+- 2026-12-21 Dependency hardening (practices review, plan approved by the user): Rust pinned to 1.100.1; `.cargo/config.toml` `[registry] global-min-publish-age = "3 days"` (respected from Cargo 1.100; checked: a fresh resolve skips smallvec 1.16.7, published 45 h earlier); `deny.toml` + cargo-deny in CI via `scripts/ci.sh` (Linux job; covers the Windows target too); release profile `panic = "abort"`; `scripts/check.ps1` fast check for the Stop hook.
 - 2026-12-20 Released v0.1.0: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0 (Windows zip + Linux tar.gz with sha256; the downloaded Windows exe was checked: checksum matches, `--version` 0.1.0, `status --demo` exit 2). The laptop runs 0.1.0 from `~/.agent-meter`.
 - 2026-12-20 Release prep v0.1.0: hidden `status --demo` (made-up data), `docs/demo-status.svg` (regenerate: `cargo test regenerate_demo_svg -- --ignored`), CHANGELOG, `release.yml` (tag `v*` -> Windows zip + Linux tar.gz + sha256 on the GitHub release).
 - 2026-12-20 Token totals (today / 7 days, model shares) for Claude Code (transcripts, deduped by message id) and Codex (session logs: input - cached + output), sources `claude-tokens` / `codex-tokens`; cache reads stored but not in the headline.
@@ -81,6 +82,10 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - An "unavailable" Antigravity DB (e.g. locked) hides previously collected activity in `status`.
 - If Codex `resets_at` jitters across midnight UTC, the alert cycle key changes and may re-toast.
 
+## Open questions
+- `chrono` is unmaintained (RUSTSEC-2026-0543, no vulnerability, no safe upgrade); it is ignored in `deny.toml` with a reason. Migrate to `jiff` (recommended by the advisory)? It touches most modules; needs the user's decision.
+- GUI toolkit question from the practices review (Tauri vs Slint/egui): agent-meter has no GUI and does not use the Tauri framework; `tauri-winrt-notification` is only a toast library. Nothing to switch unless a tray UI is wanted.
+
 ## Decisions
 - 2026-12-19 - Public repository GredesCerber/agent-meter, README in English and Russian - portfolio project (user's decision).
 - 2026-12-19 - Local-first, no public hosting of usage data - private repository names and usage must not leak.
@@ -96,6 +101,8 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-20 - Claude limits come from a statusline tap (the only place Claude Code exposes them); the edit lives in agent-config and was approved by the user there.
 - 2026-12-20 - Scope narrowed (user): agent-meter = live limits + early alerts, zero tokens spent. Weekly token/minute history stays in the Sunday cleanup report (agent-config session's advice). Supersedes the HTML report in the Plan and the statusline-tap decision.
 - 2026-12-20 - Claude limits from `claude -p /usage --output-format json` (checked: total_cost_usd 0, num_turns 0); Codex from `codex app-server` with a hard allowlist of three JSON-RPC methods (initialize, initialized, account/rateLimits/read).
+- 2026-12-21 - Supply chain: new crate versions must be at least 3 days old (Cargo `global-min-publish-age`); `Cargo.lock` committed and every cargo command in CI uses `--locked`; cargo-deny gates licenses (permissive list; MPL-2.0 allowed only for `option-ext`, file-level copyleft, unmodified), sources (crates.io only) and RustSec advisories. No cargo-audit, cargo-vet, Miri, SBOM or PGO.
+- 2026-12-21 - `scripts/ci.sh` is the full CI (GitHub Linux job and local WSL via the agent setup's ci-wsl.ps1); `scripts/check.ps1` is the fast check run by the Stop hook - changing it needs the user's "да".
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
