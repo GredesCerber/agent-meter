@@ -4,6 +4,8 @@
 # rust-toolchain.toml (rustup installs it) and cargo-deny on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# rustup installed without editing the shell profile (e.g. in WSL) keeps its tools here
+if [ -d "$HOME/.cargo/bin" ]; then export PATH="$HOME/.cargo/bin:$PATH"; fi
 
 echo "== toolchain"
 rustup show active-toolchain || rustup toolchain install
