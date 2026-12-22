@@ -1,6 +1,7 @@
 //! Plain-text rendering of the `status` command.
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
 use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
@@ -9,15 +10,15 @@ use crate::time;
 const TOP_REPOS: usize = 10;
 
 pub struct StatusInput<'a> {
-    pub now: DateTime<Utc>,
-    pub cycle_start: NaiveDate,
-    pub cycle_end: NaiveDate,
+    pub now: Timestamp,
+    pub cycle_start: Date,
+    pub cycle_end: Date,
     /// Cost per private repo, any order.
     pub repo_costs: &'a [(String, f64)],
-    pub daily: &'a [(NaiveDate, f64)],
+    pub daily: &'a [(Date, f64)],
     pub public_repos: i64,
     pub private_repos: i64,
-    pub collected_at: Option<DateTime<Utc>>,
+    pub collected_at: Option<Timestamp>,
 }
 
 /// Forecast and alert level for the current cycle.
@@ -26,7 +27,7 @@ pub struct Evaluation {
     pub forecast: Forecast,
     pub level: Level,
     /// The day the forecast is anchored to (the day of the last collect).
-    pub today: NaiveDate,
+    pub today: Date,
 }
 
 /// `None` when nothing has been collected yet.
@@ -67,7 +68,7 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
             1,
         );
     };
-    let last_day = input.cycle_end - Duration::days(1);
+    let last_day = time::shift_days(input.cycle_end, -1);
     let mut out = String::new();
     out.push_str(&format!(
         "GitHub Actions, billing cycle {} to {} (UTC)\n",
@@ -114,11 +115,14 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
         linux_equivalent_minutes(f.used),
         INCLUDED_USD / LINUX_EQ
     ));
-    let elapsed_days = (today - input.cycle_start).num_days() + 1;
-    let cycle_days = (input.cycle_end - input.cycle_start).num_days();
+    let elapsed_days = time::days_between(input.cycle_start, today) + 1;
+    let cycle_days = time::days_between(input.cycle_start, input.cycle_end);
     out.push_str(&forecast_line(&f, elapsed_days, cycle_days));
-    out.push_str(&format!("Collected {}\n", age(input.now - collected)));
-    if input.now - collected > Duration::hours(24) {
+    out.push_str(&format!(
+        "Collected {}\n",
+        age(input.now.duration_since(collected))
+    ));
+    if input.now.duration_since(collected) > SignedDuration::from_hours(24) {
         out.push_str("STALE: data is over a day old; run `agent-meter collect`.\n");
     }
 
@@ -159,8 +163,8 @@ fn forecast_line(f: &Forecast, elapsed_days: i64, cycle_days: i64) -> String {
     )
 }
 
-pub fn age(d: Duration) -> String {
-    let mins = d.num_minutes();
+pub fn age(d: SignedDuration) -> String {
+    let mins = d.as_mins();
     if mins < 1 {
         "just now".to_string()
     } else if mins < 60 {
@@ -176,13 +180,13 @@ pub fn age(d: Duration) -> String {
 mod tests {
     use super::*;
 
-    fn d(s: &str) -> NaiveDate {
+    fn d(s: &str) -> Date {
         s.parse().unwrap()
     }
 
     fn input<'a>(
         repo_costs: &'a [(String, f64)],
-        daily: &'a [(NaiveDate, f64)],
+        daily: &'a [(Date, f64)],
         collected: Option<&str>,
     ) -> StatusInput<'a> {
         StatusInput {
@@ -281,9 +285,9 @@ mod tests {
 
     #[test]
     fn age_formatting() {
-        assert_eq!(age(Duration::seconds(10)), "just now");
-        assert_eq!(age(Duration::minutes(12)), "12 min ago");
-        assert_eq!(age(Duration::minutes(180)), "3 h ago");
-        assert_eq!(age(Duration::days(2)), "2 days ago");
+        assert_eq!(age(SignedDuration::from_secs(10)), "just now");
+        assert_eq!(age(SignedDuration::from_mins(12)), "12 min ago");
+        assert_eq!(age(SignedDuration::from_mins(180)), "3 h ago");
+        assert_eq!(age(SignedDuration::from_hours(48)), "2 days ago");
     }
 }

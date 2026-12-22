@@ -28,9 +28,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, TimeZone, Utc};
 use clap::builder::RangedU64ValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
 use crate::billing::Prices;
 use crate::github::GithubApi;
@@ -236,7 +238,7 @@ fn run_collect(store: &Store, sources: &[Source]) -> bool {
 
 fn collect_github(store: &Store) -> Result<()> {
     let started = Instant::now();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (cycle_start, _) = billing::cycle_for(time::utc_date(now));
     let client = github::Client::new(github::token()?);
     let summary = collect::collect(&client, store, cycle_start, &Prices::default(), now)?;
@@ -267,7 +269,7 @@ fn collect_github(store: &Store) -> Result<()> {
 /// The official app-server first; the session logs only if it cannot be read.
 fn collect_codex(store: &Store) -> Result<()> {
     let started = Instant::now();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let dir = codex::sessions_dir().context("cannot determine the Codex folder")?;
     let app_server = codex_rpc::reader();
     let reader = app_server
@@ -313,12 +315,13 @@ fn collect_codex(store: &Store) -> Result<()> {
 /// `claude -p /usage`: no model call, so no tokens (guarded on every run).
 fn collect_claude(store: &Store) -> Result<()> {
     let started = Instant::now();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let Some(runner) = claude::runner() else {
         println!("Claude Code: CLI not found (set AGENT_METER_CLAUDE_PATH), skipped");
         return Ok(());
     };
-    match claude::collect(store, &runner, notify::platform().as_ref(), now, &Local)? {
+    let tz = time::system_zone()?;
+    match claude::collect(store, &runner, notify::platform().as_ref(), now, &tz)? {
         claude::Outcome::Skipped(reason) => {
             println!("Claude Code: disabled ({reason}); re-enable with `agent-meter enable claude`")
         }
@@ -353,11 +356,13 @@ fn collect_tokens(store: &Store, source: &str) -> Result<()> {
         eprintln!("agent-meter: warning: {label} tokens: cannot determine the folder");
         return Ok(());
     };
-    let result = if source == tokens::CLAUDE {
-        tokens::collect_claude(store, &dir, Utc::now(), &Local)
-    } else {
-        tokens::collect_codex(store, &dir, Utc::now(), &Local)
-    };
+    let result = time::system_zone().and_then(|tz| {
+        if source == tokens::CLAUDE {
+            tokens::collect_claude(store, &dir, Timestamp::now(), &tz)
+        } else {
+            tokens::collect_codex(store, &dir, Timestamp::now(), &tz)
+        }
+    });
     match result {
         Ok(s) => {
             println!(
@@ -398,9 +403,10 @@ fn collect_antigravity(store: &Store) -> Result<()> {
 }
 
 fn collect_antigravity_activity(store: &Store) -> Result<()> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let db = antigravity::db_path().context("cannot determine the home directory")?;
-    match antigravity::collect(store, &db, now, &Local)? {
+    let tz = time::system_zone()?;
+    match antigravity::collect(store, &db, now, &tz)? {
         antigravity::Outcome::NotInstalled => println!("Antigravity: not installed, skipped"),
         antigravity::Outcome::Unavailable(why) => {
             eprintln!("agent-meter: warning: Antigravity data unavailable: {why}");
@@ -422,7 +428,7 @@ fn collect_antigravity_quota(store: &Store) -> Result<()> {
     let started = Instant::now();
     let agy = agy::runner();
     let runner = agy.as_ref().map(|a| a as &dyn agy::UsageRunner);
-    match agy::collect_quota(store, runner, Utc::now())? {
+    match agy::collect_quota(store, runner, Timestamp::now())? {
         agy::QuotaOutcome::NotAvailable => {
             println!("Antigravity quota: CLI not installed, skipped");
         }
@@ -439,14 +445,14 @@ fn collect_antigravity_quota(store: &Store) -> Result<()> {
 
 /// Everything `status` and the alerts need, read from the store.
 struct StatusData {
-    now: DateTime<Utc>,
-    cycle_start: chrono::NaiveDate,
-    cycle_end: chrono::NaiveDate,
+    now: Timestamp,
+    cycle_start: Date,
+    cycle_end: Date,
     repo_costs: Vec<(String, f64)>,
-    daily: Vec<(chrono::NaiveDate, f64)>,
+    daily: Vec<(Date, f64)>,
     public_repos: i64,
     private_repos: i64,
-    collected_at: Option<DateTime<Utc>>,
+    collected_at: Option<Timestamp>,
     codex: Option<codex::CodexData>,
     codex_collected: bool,
     antigravity: Option<antigravity::AntigravityData>,
@@ -456,10 +462,10 @@ struct StatusData {
 }
 
 impl StatusData {
-    fn load(store: &Store) -> Result<Self> {
-        let now = Utc::now();
+    fn load(store: &Store, tz: &TimeZone) -> Result<Self> {
+        let now = Timestamp::now();
         let (cycle_start, cycle_end) = billing::cycle_for(time::utc_date(now));
-        let today = time::local_date(now, &Local);
+        let today = time::local_date(now, tz);
         Ok(Self {
             now,
             cycle_start,
@@ -494,17 +500,15 @@ impl StatusData {
 }
 
 fn run_status(store: &Store) -> Result<u8> {
-    let (text, code) = render_status(&StatusData::load(store)?, &Local);
+    let tz = time::system_zone()?;
+    let (text, code) = render_status(&StatusData::load(store, &tz)?, &tz);
     print!("{text}");
     Ok(code)
 }
 
 /// GitHub, Codex, Antigravity, then Claude Code. The exit code is the worst level
 /// across sources; 1 when no source has any data.
-fn render_status<Tz: TimeZone>(data: &StatusData, tz: &Tz) -> (String, u8)
-where
-    Tz::Offset: std::fmt::Display,
-{
+fn render_status(data: &StatusData, tz: &TimeZone) -> (String, u8) {
     let mut sections: Vec<String> = Vec::new();
     let mut code = 0;
     let mut any_data = false;
@@ -576,7 +580,8 @@ where
 /// Show toasts for the selected sources; problems are reported on stderr and
 /// never stop the other sources.
 fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]) {
-    let data = match StatusData::load(store) {
+    let loaded = time::system_zone().and_then(|tz| Ok((StatusData::load(store, &tz)?, tz)));
+    let (data, tz) = match loaded {
         Ok(d) => d,
         Err(e) => {
             eprintln!("agent-meter: error: alerts: {e:#}");
@@ -599,21 +604,21 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Codex)
         && let Some(c) = &data.codex
     {
-        let today = time::local_date(data.now, &Local);
+        let today = time::local_date(data.now, &tz);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,
             alert::CODEX_STATE_KEY,
             alert::CODEX_TITLE,
             codex::level(c, data.now),
-            &|level| codex::alert_body(c, level, data.now, &Local),
+            &|level| codex::alert_body(c, level, data.now, &tz),
             codex::cycle_start(c, today),
             data.now,
         ) {
             eprintln!("agent-meter: error: codex alert: {e:#}");
         }
         // Free resets that are about to expire: once per credit (keyed by expiry).
-        for (key, text) in codex::expiring_credits(c, data.now, &Local) {
+        for (key, text) in codex::expiring_credits(c, data.now, &tz) {
             if let Err(e) =
                 alert::apply_once(store, notifier, &key, alert::CODEX_TITLE, &text, data.now)
             {
@@ -624,14 +629,14 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Antigravity)
         && let Some(q) = data.antigravity.as_ref().and_then(|a| a.quota.as_ref())
     {
-        let today = time::local_date(data.now, &Local);
+        let today = time::local_date(data.now, &tz);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,
             alert::ANTIGRAVITY_STATE_KEY,
             alert::ANTIGRAVITY_TITLE,
             agy::level(q, data.now),
-            &|level| agy::alert_body(q, level, data.now, &Local),
+            &|level| agy::alert_body(q, level, data.now, &tz),
             agy::cycle_start(q, data.now, today),
             data.now,
         ) {
@@ -641,14 +646,14 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Claude)
         && let Some(c) = &data.claude
     {
-        let today = time::local_date(data.now, &Local);
+        let today = time::local_date(data.now, &tz);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,
             alert::CLAUDE_STATE_KEY,
             alert::CLAUDE_TITLE,
             claude::level(c, data.now),
-            &|level| claude::alert_body(c, level, data.now, &Local),
+            &|level| claude::alert_body(c, level, data.now, &tz),
             claude::cycle_start(c, today),
             data.now,
         ) {
@@ -741,7 +746,7 @@ mod tests {
 
     #[test]
     fn status_without_any_data_exits_1() {
-        let (text, code) = render_status(&empty_data("2026-12-19T18:00:00Z"), &Utc);
+        let (text, code) = render_status(&empty_data("2026-12-19T18:00:00Z"), &TimeZone::UTC);
         assert_eq!(code, 1);
         assert!(text.contains("agent-meter collect"));
         // "Not installed" is not data either.
@@ -752,21 +757,21 @@ mod tests {
             days: vec![],
             quota: None,
         });
-        assert_eq!(render_status(&data, &Utc).1, 1);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 1);
     }
 
     #[test]
     fn status_exit_code_is_the_worst_level() {
         let mut data = empty_data("2026-12-19T18:00:00Z");
         data.codex = Some(codex_data(52.0));
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         assert!(text.starts_with("Codex (plan: plus): weekly 52%"), "{text}");
 
         data.codex = Some(codex_data(84.0));
-        assert_eq!(render_status(&data, &Utc).1, 2);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 2);
         data.codex = Some(codex_data(100.0));
-        assert_eq!(render_status(&data, &Utc).1, 3);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 3);
     }
 
     #[test]
@@ -780,7 +785,7 @@ mod tests {
             days: vec![("2026-12-19".parse().unwrap(), 2, 14)],
             quota: None,
         });
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         let (g, c, a) = (
             text.find("GitHub Actions").unwrap(),
@@ -810,16 +815,16 @@ mod tests {
             days: vec![],
             quota: Some(quota(24.0)),
         });
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         assert!(
             text.contains("Antigravity quota: Gemini Models weekly 24% used"),
             "{text}"
         );
         data.antigravity.as_mut().unwrap().quota = Some(quota(85.0));
-        assert_eq!(render_status(&data, &Utc).1, 2);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 2);
         data.antigravity.as_mut().unwrap().quota = Some(quota(100.0));
-        assert_eq!(render_status(&data, &Utc).1, 3);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 3);
     }
 
     #[test]
@@ -827,12 +832,12 @@ mod tests {
         let mut data = empty_data("2026-12-19T18:00:00Z");
         data.codex = Some(codex_data(10.0));
         // Nothing collected for Claude: a neutral line, the exit code is unchanged.
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         assert!(text.ends_with(&format!("{}\n", claude::NO_DATA)), "{text}");
         // Only the missing Claude data: still "no data yet" overall.
         assert_eq!(
-            render_status(&empty_data("2026-12-19T18:00:00Z"), &Utc).1,
+            render_status(&empty_data("2026-12-19T18:00:00Z"), &TimeZone::UTC).1,
             1
         );
 
@@ -846,20 +851,20 @@ mod tests {
             disabled: None,
         };
         data.claude = Some(claude_data(40.0));
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         assert!(
             text.contains("Claude Code: week 40% (resets Dec 24 07:00)"),
             "{text}"
         );
         data.claude = Some(claude_data(85.0));
-        assert_eq!(render_status(&data, &Utc).1, 2);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 2);
         data.claude = Some(claude_data(100.0));
-        assert_eq!(render_status(&data, &Utc).1, 3);
+        assert_eq!(render_status(&data, &TimeZone::UTC).1, 3);
         // Claude data alone is data.
         let mut only = empty_data("2026-12-19T18:00:00Z");
         only.claude = Some(claude_data(40.0));
-        assert_eq!(render_status(&only, &Utc).1, 0);
+        assert_eq!(render_status(&only, &TimeZone::UTC).1, 0);
 
         // A disabled source is shown (and is not an error or a threshold).
         let mut off = empty_data("2026-12-19T18:00:00Z");
@@ -871,7 +876,7 @@ mod tests {
                 at: "2026-12-19T12:00:00Z".parse().unwrap(),
             }),
         });
-        let (text, code) = render_status(&off, &Utc);
+        let (text, code) = render_status(&off, &TimeZone::UTC);
         assert_eq!(code, 0);
         assert!(
             text.starts_with("Claude Code: disabled (the reply reports a cost of $0.0004)"),
@@ -890,7 +895,7 @@ mod tests {
         data.codex = Some(codex_data(10.0));
         data.codex_tokens = Some(totals(400_000, 3_100_000));
         data.claude_tokens = Some(totals(1_200_000, 9_800_000));
-        let (text, code) = render_status(&data, &Utc);
+        let (text, code) = render_status(&data, &TimeZone::UTC);
         assert_eq!(code, 0);
         let codex_line = "Codex tokens: today 400k · 7 days 3.1M\n";
         assert!(text.contains(codex_line), "{text}");
@@ -910,12 +915,16 @@ mod tests {
         // Tokens alone are not limit data: still exit 1, but the lines are shown.
         let mut only = empty_data("2026-12-19T18:00:00Z");
         only.claude_tokens = Some(totals(5, 10));
-        let (text, code) = render_status(&only, &Utc);
+        let (text, code) = render_status(&only, &TimeZone::UTC);
         assert_eq!(code, 1);
         assert!(text.starts_with("Claude Code tokens:"), "{text}");
         // Without totals the line is omitted.
         data.codex_tokens = None;
-        assert!(!render_status(&data, &Utc).0.contains("Codex tokens"));
+        assert!(
+            !render_status(&data, &TimeZone::UTC)
+                .0
+                .contains("Codex tokens")
+        );
     }
 
     #[test]

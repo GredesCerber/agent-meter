@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 
 use crate::store::{FileCursor, Snapshot, Store};
 use crate::time;
@@ -33,7 +33,7 @@ pub fn plan_read(
     match prev {
         None => {
             let age_ms = now_ms.saturating_sub(mtime_ms);
-            (age_ms <= Duration::days(first_run_days).num_milliseconds()).then_some(0)
+            (age_ms <= first_run_days.saturating_mul(86_400_000)).then_some(0)
         }
         Some(c) if c.size == size && c.mtime == mtime_ms => None,
         // The file shrank: it was rewritten, read it again from the start.
@@ -82,9 +82,9 @@ pub fn store_if_changed(
     store: &Store,
     source: &str,
     window: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
     used_pct: f64,
-    resets_at: Option<DateTime<Utc>>,
+    resets_at: Option<Timestamp>,
 ) -> Result<bool> {
     let observed_at = time::millis(observed_at);
     let resets_at = resets_at.map(time::millis);

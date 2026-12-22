@@ -4,7 +4,8 @@ use std::cell::Cell;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -43,8 +44,8 @@ pub struct Job {
     pub name: Option<String>,
     pub status: String,
     pub conclusion: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
     #[serde(default)]
     pub labels: Vec<String>,
 }
@@ -66,7 +67,7 @@ pub struct JobsPage {
 /// What `collect` needs from GitHub; faked in tests.
 pub trait GithubApi {
     fn repos(&self) -> Result<Vec<Repo>>;
-    fn runs(&self, repo: &str, created_since: NaiveDate) -> Result<Vec<Run>>;
+    fn runs(&self, repo: &str, created_since: Date) -> Result<Vec<Run>>;
     fn jobs(&self, repo: &str, run_id: i64) -> Result<Vec<Job>>;
     /// Number of HTTP requests made so far.
     fn calls(&self) -> u32 {
@@ -101,7 +102,7 @@ pub fn rate_limit_message(
     }
     let when = reset
         .and_then(|r| r.parse::<i64>().ok())
-        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .and_then(|secs| Timestamp::from_second(secs).ok())
         .map(|t| format!("resets at {} UTC", time::utc_date_time(t)))
         .unwrap_or_else(|| "reset time unknown".to_string());
     Some(format!(
@@ -213,7 +214,7 @@ impl GithubApi for Client {
         })
     }
 
-    fn runs(&self, repo: &str, created_since: NaiveDate) -> Result<Vec<Run>> {
+    fn runs(&self, repo: &str, created_since: Date) -> Result<Vec<Run>> {
         paginate(PER_PAGE, |page| {
             Ok(self
                 .get::<RunsPage>(

@@ -1,6 +1,8 @@
 //! Burn-rate forecast for one billing cycle (pure functions).
 
-use chrono::{Duration, NaiveDate};
+use jiff::civil::Date;
+
+use crate::time;
 
 /// Share of the budget at which `status` starts warning.
 pub const WARN_PCT: f64 = 80.0;
@@ -12,7 +14,7 @@ pub enum Reach {
     /// Already at or past the threshold.
     Reached,
     /// Will be crossed on this date at the current burn rate.
-    On(NaiveDate),
+    On(Date),
     /// Would be crossed only after the cycle ends.
     NotThisCycle,
     /// No recent spending, so no date can be given.
@@ -32,11 +34,11 @@ pub struct Forecast {
 
 pub struct Input<'a> {
     /// Cost per day (UTC date) inside the cycle; missing days count as 0.
-    pub daily: &'a [(NaiveDate, f64)],
-    pub today: NaiveDate,
-    pub cycle_start: NaiveDate,
+    pub daily: &'a [(Date, f64)],
+    pub today: Date,
+    pub cycle_start: Date,
     /// First day of the next cycle (exclusive end).
-    pub cycle_end: NaiveDate,
+    pub cycle_end: Date,
     pub budget: f64,
 }
 
@@ -56,9 +58,9 @@ pub fn forecast(input: &Input<'_>) -> Forecast {
         .sum();
 
     // Window: the last 7 days including today, or fewer in a young cycle.
-    let elapsed = (today - cycle_start).num_days() + 1;
+    let elapsed = time::days_between(cycle_start, today) + 1;
     let n = elapsed.clamp(1, WINDOW_DAYS);
-    let window_start = today - Duration::days(n - 1);
+    let window_start = time::shift_days(today, 1 - n);
     let window_sum: f64 = daily
         .iter()
         .filter(|(d, _)| *d >= window_start && *d <= today)
@@ -67,7 +69,7 @@ pub fn forecast(input: &Input<'_>) -> Forecast {
     let avg_daily = window_sum / n as f64;
 
     // Days after today that are still inside the cycle.
-    let days_left = ((cycle_end - today).num_days() - 1).max(0);
+    let days_left = (time::days_between(today, cycle_end) - 1).max(0);
     let projected_total = used + avg_daily * days_left as f64;
 
     let pct_of = |v: f64| {
@@ -85,11 +87,10 @@ pub fn forecast(input: &Input<'_>) -> Forecast {
             Reach::NoBurn
         } else {
             let days = (remaining / avg_daily).ceil() as i64;
-            let date = today + Duration::days(days);
-            if date >= cycle_end {
-                Reach::NotThisCycle
-            } else {
-                Reach::On(date)
+            // A tiny burn rate gives a date beyond what a calendar holds.
+            match time::add_days(today, days) {
+                Some(date) if date < cycle_end => Reach::On(date),
+                _ => Reach::NotThisCycle,
             }
         }
     };
@@ -144,27 +145,22 @@ pub fn level_code(level: Level) -> u8 {
 mod tests {
     use super::*;
 
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    fn d(y: i16, m: i8, day: i8) -> Date {
+        jiff::civil::date(y, m, day)
     }
 
     /// `per_day` dollars on each day from `from` to `to` inclusive.
-    fn flat(from: NaiveDate, to: NaiveDate, per_day: f64) -> Vec<(NaiveDate, f64)> {
+    fn flat(from: Date, to: Date, per_day: f64) -> Vec<(Date, f64)> {
         let mut v = Vec::new();
         let mut cur = from;
         while cur <= to {
             v.push((cur, per_day));
-            cur += Duration::days(1);
+            cur = cur.tomorrow().unwrap();
         }
         v
     }
 
-    fn run(
-        daily: &[(NaiveDate, f64)],
-        today: NaiveDate,
-        start: NaiveDate,
-        end: NaiveDate,
-    ) -> Forecast {
+    fn run(daily: &[(Date, f64)], today: Date, start: Date, end: Date) -> Forecast {
         forecast(&Input {
             daily,
             today,
@@ -262,6 +258,14 @@ mod tests {
         assert_eq!(f.avg_daily, 0.0);
         assert_eq!(f.projected_total, 6.0);
         assert_eq!(f.reach_full, Reach::NoBurn);
+    }
+
+    #[test]
+    fn a_tiny_burn_rate_is_not_this_cycle() {
+        let daily = [(d(2026, 12, 10), 1e-12)];
+        let f = run(&daily, d(2026, 12, 10), d(2026, 12, 1), d(2027, 1, 1));
+        assert_eq!(f.reach_warn, Reach::NotThisCycle);
+        assert_eq!(f.reach_full, Reach::NotThisCycle);
     }
 
     #[test]

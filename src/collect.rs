@@ -1,7 +1,8 @@
 //! Pull Actions data from GitHub into the local store.
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
 
 use crate::billing::{self, Prices};
 use crate::github::{GithubApi, Job};
@@ -16,12 +17,12 @@ pub fn collected_key(source: &str) -> String {
     format!("collected_at:{source}")
 }
 
-pub fn set_collected(store: &Store, source: &str, at: DateTime<Utc>) -> Result<()> {
+pub fn set_collected(store: &Store, source: &str, at: Timestamp) -> Result<()> {
     store.set_meta(&collected_key(source), &time::secs(at))
 }
 
 /// When `source` was last collected; GitHub falls back to the legacy key.
-pub fn get_collected(store: &Store, source: &str) -> Result<Option<DateTime<Utc>>> {
+pub fn get_collected(store: &Store, source: &str) -> Result<Option<Timestamp>> {
     let mut raw = store.get_meta(&collected_key(source))?;
     if raw.is_none() && source == "github" {
         raw = store.get_meta(COLLECTED_AT_KEY)?;
@@ -81,9 +82,9 @@ pub fn job_row(repo: &str, run_name: Option<&str>, job: &Job, prices: &Prices) -
 pub fn collect(
     api: &dyn GithubApi,
     store: &Store,
-    since: NaiveDate,
+    since: Date,
     prices: &Prices,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Summary> {
     let seen_at = time::secs(now);
     let mut summary = Summary::default();
@@ -121,7 +122,7 @@ fn collect_repo(
     api: &dyn GithubApi,
     store: &Store,
     repo: &str,
-    since: NaiveDate,
+    since: Date,
     prices: &Prices,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -167,7 +168,7 @@ mod tests {
         fn repos(&self) -> Result<Vec<Repo>> {
             Ok(self.repos.clone())
         }
-        fn runs(&self, repo: &str, _: NaiveDate) -> Result<Vec<Run>> {
+        fn runs(&self, repo: &str, _: Date) -> Result<Vec<Run>> {
             if self.fail_repos.iter().any(|r| r == repo) {
                 anyhow::bail!("HTTP 502 for {repo}");
             }
@@ -209,7 +210,7 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         "2026-12-19T12:00:00Z".parse().unwrap()
     }
 
@@ -246,7 +247,7 @@ mod tests {
     fn collects_only_private_repos_and_is_incremental() {
         let store = Store::open_in_memory().unwrap();
         let api = fake("completed");
-        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let since: Date = "2026-12-01".parse().unwrap();
         let s1 = collect(&api, &store, since, &Prices::default(), now()).unwrap();
         assert_eq!(s1.private_scanned, 1);
         assert_eq!(s1.public_repos, 1);
@@ -269,7 +270,7 @@ mod tests {
     fn unfinished_runs_are_refetched() {
         let store = Store::open_in_memory().unwrap();
         let api = fake("in_progress");
-        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let since: Date = "2026-12-01".parse().unwrap();
         collect(&api, &store, since, &Prices::default(), now()).unwrap();
         collect(&api, &store, since, &Prices::default(), now()).unwrap();
         assert_eq!(api.job_calls.get(), 2);
@@ -294,7 +295,7 @@ mod tests {
         let mut api = fake("completed");
         api.repos = vec![private("o/bad"), private("o/good")];
         api.fail_repos = vec!["o/bad".into()];
-        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let since: Date = "2026-12-01".parse().unwrap();
         let s = collect(&api, &store, since, &Prices::default(), now()).unwrap();
         assert_eq!(s.private_scanned, 2);
         assert_eq!(s.failed.len(), 1);
@@ -310,7 +311,7 @@ mod tests {
         let mut api = fake("completed");
         api.repos = vec![private("o/a"), private("o/b")];
         api.fail_repos = vec!["o/a".into(), "o/b".into()];
-        let since: NaiveDate = "2026-12-01".parse().unwrap();
+        let since: Date = "2026-12-01".parse().unwrap();
         let err = collect(&api, &store, since, &Prices::default(), now()).unwrap_err();
         assert!(format!("{err:#}").contains("all 2 private repos failed"));
         assert!(store.get_meta(COLLECTED_AT_KEY).unwrap().is_none());
@@ -325,7 +326,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             get_collected(&store, "github").unwrap(),
-            Some(now() - chrono::Duration::hours(26))
+            Some(now() - jiff::SignedDuration::from_hours(26))
         );
         // The legacy key is only github's.
         assert_eq!(get_collected(&store, "codex").unwrap(), None);

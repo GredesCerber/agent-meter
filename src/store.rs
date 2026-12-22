@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::time;
@@ -276,7 +276,7 @@ impl Store {
     }
 
     /// Cost per repository for jobs completed in `[start, end)`, biggest first.
-    pub fn repo_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(String, f64)>> {
+    pub fn repo_costs(&self, start: Date, end: Date) -> Result<Vec<(String, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT repo, SUM(cost_usd) AS c FROM jobs
              WHERE substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2
@@ -289,7 +289,7 @@ impl Store {
     }
 
     /// Cost per UTC day for jobs completed in `[start, end)`.
-    pub fn daily_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveDate, f64)>> {
+    pub fn daily_costs(&self, start: Date, end: Date) -> Result<Vec<(Date, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT substr(completed_at, 1, 10) AS d, SUM(cost_usd) FROM jobs
              WHERE d >= ?1 AND d < ?2 GROUP BY d ORDER BY d",
@@ -387,8 +387,8 @@ impl Store {
     pub fn replace_activity(
         &self,
         source: &str,
-        from_day: NaiveDate,
-        days: &[(NaiveDate, i64, i64)],
+        from_day: Date,
+        days: &[(Date, i64, i64)],
     ) -> Result<()> {
         self.begin()?;
         let result = (|| -> Result<()> {
@@ -420,9 +420,9 @@ impl Store {
     pub fn activity_range(
         &self,
         source: &str,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Result<Vec<(NaiveDate, i64, i64)>> {
+        from: Date,
+        to: Date,
+    ) -> Result<Vec<(Date, i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT day, conversations, steps FROM activity
              WHERE source = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day",
@@ -605,7 +605,7 @@ mod tests {
         }
     }
 
-    fn d(s: &str) -> NaiveDate {
+    fn d(s: &str) -> Date {
         s.parse().unwrap()
     }
 
