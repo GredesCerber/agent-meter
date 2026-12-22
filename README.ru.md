@@ -97,7 +97,7 @@ agent-meter schedule status               # показать задачу пла
 cargo build --release
 ```
 
-Нужен Rust 1.99 (версия закреплена в `rust-toolchain.toml`).
+Нужен Rust 1.100 (версия закреплена в `rust-toolchain.toml`).
 
 ## Лицензия
 
