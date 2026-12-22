@@ -3,7 +3,7 @@
 Updated: 2026-12-22, Claude
 
 ## Goal
-v0.1.0 is released and installed (hourly scheduled task on the laptop). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish, known limits, a v0.2.0 release.
+v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish and known limits (v0.2.0 went out on 2026-12-22).
 (The original v1 plan below is history; the narrowing decision of 2026-12-20 supersedes its report/tap parts.)
 
 ## Plan (approved 2026-12-19)
@@ -55,9 +55,10 @@ v0.1.0 is released and installed (hourly scheduled task on the laptop). Scope si
 
 
 ## In progress
-- Nothing open. Working tree clean, `main` in sync with `origin/main` at handoff (2026-12-22); old feature branches on origin are merged leftovers.
+- Nothing open. Old feature branches on origin are merged leftovers.
 
 ## Done recently
+- 2026-12-22 Released v0.2.0 (user's "да"; PR #12, squash f38254b): https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0. The downloaded files were checked: both checksums match, the Windows exe reports 0.2.0, `status --demo` exits 2. The laptop runs 0.2.0 from `~/.agent-meter` (`status` reads the existing database).
 - 2026-12-22 chrono replaced by jiff 1.1 (PR #11, squash 1e6fabe): `src/time.rs` with characterization tests, deny.toml ignore removed, unknown zone -> UTC with a warning. Checked: old and new binary print identical `status` on a DB copy; WSL CI passed on 3ca6359; GitHub CI green; installed on the laptop, scheduled run exit 0.
 - 2026-12-21 Dependency hardening (practices review, plan approved by the user): Rust pinned to 1.100.1; `.cargo/config.toml` `[registry] global-min-publish-age = "3 days"` (respected from Cargo 1.100; checked: a fresh resolve skips smallvec 1.16.7, published 45 h earlier); `deny.toml` + cargo-deny in CI via `scripts/ci.sh` (Linux job; covers the Windows target too); release profile `panic = "abort"`; `scripts/check.ps1` fast check for the Stop hook. GitHub Actions pinned by commit SHA. Full CI passed locally in WSL (ci-wsl.ps1, commit e445fce: fmt, clippy, 158 tests, cargo-deny) before the push.
 - 2026-12-20 Released v0.1.0: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0 (Windows zip + Linux tar.gz with sha256; the downloaded Windows exe was checked: checksum matches, `--version` 0.1.0, `status --demo` exit 2). The laptop runs 0.1.0 from `~/.agent-meter`.
@@ -110,12 +111,11 @@ v0.1.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. Release v0.2.0 (CHANGELOG "Unreleased": chrono -> jiff, time zone notes) - needs the user's "да" (releases always do).
-2. Fix the cheapest known limits: treat a moving Codex 5h reset at 0% as unchanged; prune `limit_snapshots` / `file_cursors`; store the last collect error per source and show it in `status`.
-3. GitHub estimator limits (1000-run cap warning, re-runs of older runs).
+1. Fix the cheapest known limits: treat a moving Codex 5h reset at 0% as unchanged; prune `limit_snapshots` / `file_cursors`; store the last collect error per source and show it in `status`.
+2. GitHub estimator limits (1000-run cap warning, re-runs of older runs).
 
 ## Waiting for the user's "да"
-- Any release / tag (v0.2.0).
+- Any further release / tag.
 - Changing GitHub token scopes, the scheduled task, or the agent setup (agent-config).
 
 ## Agreements with the user
