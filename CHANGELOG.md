@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- chrono replaced by jiff (chrono is unmaintained, RUSTSEC-2026-0543). Stored data and output formats are unchanged.
+- A Claude Code reset time that falls in the hour a DST change skips is now shown moved forward instead of being dropped.
+- `status`, the alerts and the local-day sources now report an error when the system time zone cannot be determined.
+
 ## [0.1.0] - 2026-12-20
 
 First public release.
