@@ -97,7 +97,7 @@ Sources are independent: if one fails (no token, unreadable file) the error goes
 cargo build --release
 ```
 
-Requires Rust 1.99 (pinned in `rust-toolchain.toml`).
+Requires Rust 1.100 (pinned in `rust-toolchain.toml`).
 
 ## License
 
