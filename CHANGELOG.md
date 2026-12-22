@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-22
 
 ### Changed
 
@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format is based on
 - A Claude Code reset time that falls in the hour a DST change skips is now shown moved forward instead of being dropped.
 - If the system time zone cannot be determined, agent-meter warns on stderr and shows times and local days in UTC instead of failing.
 - On Windows the local time zone now comes from the Windows zone name plus the IANA time zone database bundled in the binary (Windows' own rule tables and the "adjust for daylight saving time" switch are not used), and the `TZ` environment variable is honoured. Displayed times and local token/activity days follow that zone.
+- Building from source now needs Rust 1.100 (was 1.99); rustup installs the pinned toolchain automatically.
 
 ## [0.1.0] - 2026-12-20
 
@@ -33,4 +34,5 @@ First public release.
 
 agent-meter is about live limits and early alerts. It keeps no usage history and has no report command; it spends no tokens.
 
+[0.2.0]: https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0
 [0.1.0]: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0
