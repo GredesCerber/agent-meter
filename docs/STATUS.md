@@ -3,7 +3,8 @@
 Updated: 2026-12-22, Claude
 
 ## Goal
-Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code, Codex and Google Antigravity usage, forecasts when each budget runs out, and warns early.
+v0.1.0 is released and installed (hourly scheduled task on the laptop). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish, known limits, a v0.2.0 release.
+(The original v1 plan below is history; the narrowing decision of 2026-12-20 supersedes its report/tap parts.)
 
 ## Plan (approved 2026-12-19)
 
@@ -54,7 +55,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 
 ## In progress
-- Nothing open.
+- Nothing open. Working tree clean, `main` in sync with `origin/main` at handoff (2026-12-22); old feature branches on origin are merged leftovers.
 
 ## Done recently
 - 2026-12-22 chrono replaced by jiff 1.1 (PR #11, squash 1e6fabe): `src/time.rs` with characterization tests, deny.toml ignore removed, unknown zone -> UTC with a warning. Checked: old and new binary print identical `status` on a DB copy; WSL CI passed on 3ca6359; GitHub CI green; installed on the laptop, scheduled run exit 0.
@@ -109,8 +110,18 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
-1. (done 2026-12-20: the agent-config session removed the statusline tap, agent-config commit b33ab93)
-2. After v0.1.0: open questions from the known-limits lists above.
+1. Release v0.2.0 (CHANGELOG "Unreleased": chrono -> jiff, time zone notes) - needs the user's "да" (releases always do).
+2. Fix the cheapest known limits: treat a moving Codex 5h reset at 0% as unchanged; prune `limit_snapshots` / `file_cursors`; store the last collect error per source and show it in `status`.
+3. GitHub estimator limits (1000-run cap warning, re-runs of older runs).
+
+## Waiting for the user's "да"
+- Any release / tag (v0.2.0).
+- Changing GitHub token scopes, the scheduled task, or the agent setup (agent-config).
+
+## Agreements with the user
+- The agent squash-merges its own PRs once CI is green (2026-12-19); until 2026-12-25 this also covers the current wave without a separate "да".
+- Before a push: full CI in WSL (`ci-wsl.ps1`); before a PR: fresh-context review; advisor at the checkpoints in the global rules.
+- No tokens may be spent by the tool itself; never run `claude -p /usage` from Git Bash.
 
 ## Gotchas
 - Local CI in WSL: system packages and rustup come from the agent setup's `wsl-setup.ps1` (no sudo password needed); `ci-wsl.ps1` sources `~/.cargo/env`. Project-specific extra: `cargo install --locked cargo-deny` (done 2026-12-21). `scripts/ci.sh` must not call sudo.
