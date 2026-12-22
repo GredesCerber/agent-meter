@@ -16,12 +16,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::codex::{WindowObs, window_name};
 use crate::proc;
+use crate::time;
 
 /// Environment variable overriding the location of the Codex CLI.
 pub const PATH_ENV: &str = "AGENT_METER_CODEX_PATH";
@@ -56,7 +57,8 @@ pub fn request_line(method: &str, id: Option<u64>, params: Option<Value>) -> Res
 pub struct Credits {
     pub available: u32,
     /// Expiry of each available credit, earliest first. Ids are never kept.
-    pub expires: Vec<DateTime<Utc>>,
+    #[serde(with = "time::stored_list")]
+    pub expires: Vec<Timestamp>,
 }
 
 /// What `account/rateLimits/read` says.
@@ -70,20 +72,17 @@ pub struct Limits {
 
 /// Unix seconds (milliseconds are recognised by magnitude), a numeric string
 /// or an ISO 8601 string, as a time.
-fn to_time(v: &Value) -> Option<DateTime<Utc>> {
+fn to_time(v: &Value) -> Option<Timestamp> {
     let from_unix = |n: f64| {
         if !n.is_finite() {
             return None;
         }
         let secs = if n.abs() >= 1e11 { n / 1000.0 } else { n };
-        DateTime::from_timestamp(secs as i64, 0)
+        Timestamp::from_second(secs as i64).ok()
     };
     match v {
         Value::Number(n) => from_unix(n.as_f64()?),
-        Value::String(s) => s
-            .parse::<DateTime<Utc>>()
-            .ok()
-            .or_else(|| from_unix(s.trim().parse().ok()?)),
+        Value::String(s) => time::parse_stored(s).or_else(|| from_unix(s.trim().parse().ok()?)),
         _ => None,
     }
 }
@@ -114,7 +113,7 @@ fn credits(v: Option<&Value>) -> Credits {
                 .is_some_and(|s| s.eq_ignore_ascii_case("available"))
         })
         .collect();
-    let mut expires: Vec<DateTime<Utc>> = available_credits
+    let mut expires: Vec<Timestamp> = available_credits
         .iter()
         .filter_map(|c| c.get("expiresAt").and_then(to_time))
         .collect();
@@ -275,7 +274,7 @@ pub fn reader() -> Option<AppServer> {
 mod tests {
     use super::*;
 
-    fn t(s: &str) -> DateTime<Utc> {
+    fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
 
@@ -343,7 +342,7 @@ mod tests {
         assert_eq!(l.windows[0].used_pct, 8.5);
         assert_eq!(
             l.windows[0].resets_at,
-            DateTime::from_timestamp(1797717679, 0)
+            Timestamp::from_second(1797717679).ok()
         );
         assert_eq!(l.windows[1].window, "weekly");
         assert_eq!(l.windows[1].used_pct, 52.0);
@@ -351,7 +350,7 @@ mod tests {
         assert_eq!(l.credits.available, 1);
         assert_eq!(
             l.credits.expires,
-            vec![DateTime::from_timestamp(1798276500, 0).unwrap()]
+            vec![Timestamp::from_second(1798276500).unwrap()]
         );
         assert!(!format!("{l:?}").contains("credit-made-up"));
     }

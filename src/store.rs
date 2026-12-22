@@ -3,8 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::time;
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -274,31 +276,31 @@ impl Store {
     }
 
     /// Cost per repository for jobs completed in `[start, end)`, biggest first.
-    pub fn repo_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(String, f64)>> {
+    pub fn repo_costs(&self, start: Date, end: Date) -> Result<Vec<(String, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT repo, SUM(cost_usd) AS c FROM jobs
              WHERE substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2
              GROUP BY repo HAVING c > 0 ORDER BY c DESC, repo",
         )?;
-        let rows = stmt.query_map(params![start.to_string(), end.to_string()], |r| {
+        let rows = stmt.query_map(params![time::day_key(start), time::day_key(end)], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Cost per UTC day for jobs completed in `[start, end)`.
-    pub fn daily_costs(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveDate, f64)>> {
+    pub fn daily_costs(&self, start: Date, end: Date) -> Result<Vec<(Date, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT substr(completed_at, 1, 10) AS d, SUM(cost_usd) FROM jobs
              WHERE d >= ?1 AND d < ?2 GROUP BY d ORDER BY d",
         )?;
-        let rows = stmt.query_map(params![start.to_string(), end.to_string()], |r| {
+        let rows = stmt.query_map(params![time::day_key(start), time::day_key(end)], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
             let (d, c) = row?;
-            out.push((d.parse::<NaiveDate>().context("bad date in jobs table")?, c));
+            out.push((time::parse_day(&d).context("bad date in jobs table")?, c));
         }
         Ok(out)
     }
@@ -385,14 +387,14 @@ impl Store {
     pub fn replace_activity(
         &self,
         source: &str,
-        from_day: NaiveDate,
-        days: &[(NaiveDate, i64, i64)],
+        from_day: Date,
+        days: &[(Date, i64, i64)],
     ) -> Result<()> {
         self.begin()?;
         let result = (|| -> Result<()> {
             self.conn.execute(
                 "DELETE FROM activity WHERE source = ?1 AND day >= ?2",
-                params![source, from_day.to_string()],
+                params![source, time::day_key(from_day)],
             )?;
             for (day, conversations, steps) in days {
                 self.conn.execute(
@@ -400,7 +402,7 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(source, day) DO UPDATE SET
                        conversations = excluded.conversations, steps = excluded.steps",
-                    params![source, day.to_string(), conversations, steps],
+                    params![source, time::day_key(*day), conversations, steps],
                 )?;
             }
             Ok(())
@@ -418,24 +420,27 @@ impl Store {
     pub fn activity_range(
         &self,
         source: &str,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Result<Vec<(NaiveDate, i64, i64)>> {
+        from: Date,
+        to: Date,
+    ) -> Result<Vec<(Date, i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT day, conversations, steps FROM activity
              WHERE source = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day",
         )?;
-        let rows = stmt.query_map(params![source, from.to_string(), to.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![source, time::day_key(from), time::day_key(to)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
         let mut out = Vec::new();
         for row in rows {
             let (d, c, s) = row?;
-            out.push((d.parse::<NaiveDate>().context("bad day in activity")?, c, s));
+            out.push((time::parse_day(&d).context("bad day in activity")?, c, s));
         }
         Ok(out)
     }
@@ -600,7 +605,7 @@ mod tests {
         }
     }
 
-    fn d(s: &str) -> NaiveDate {
+    fn d(s: &str) -> Date {
         s.parse().unwrap()
     }
 

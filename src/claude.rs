@@ -10,12 +10,13 @@
 //! Everything after them, including the "what is contributing to your usage"
 //! section, is ignored and never stored or printed.
 
-use std::fmt::Display;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +28,7 @@ use crate::notify::Notifier;
 use crate::proc;
 use crate::status::age;
 use crate::store::Store;
+use crate::time;
 
 pub const SOURCE: &str = "claude";
 /// Meta key: JSON `Disabled`, present while the source is switched off.
@@ -57,7 +59,8 @@ pub const ARGS: [&str; 10] = [
 ];
 const TIMEOUT: StdDuration = StdDuration::from_secs(60);
 /// An observation older than this is reported as "last seen".
-const STALE_AFTER: Duration = Duration::hours(6);
+const STALE_AFTER: SignedDuration = SignedDuration::from_hours(6);
+const WEEK: SignedDuration = SignedDuration::from_hours(168);
 const WARN_PCT: f64 = 80.0;
 const FABLE_WARN_PCT: f64 = 90.0;
 
@@ -92,11 +95,11 @@ fn slug(s: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-fn window_len(window: &str) -> Duration {
+fn window_len(window: &str) -> SignedDuration {
     if window == FIVE_HOURS {
-        Duration::hours(5)
+        SignedDuration::from_hours(5)
     } else {
-        Duration::days(7)
+        WEEK
     }
 }
 
@@ -145,7 +148,7 @@ fn percent(text: &str) -> Option<(f64, usize)> {
 
 /// Parse the reply text of `/usage` into windows. Reset times are local time;
 /// one that is not within the window's length from `now` is dropped.
-pub fn parse_windows<Tz: TimeZone>(text: &str, now: DateTime<Utc>, tz: &Tz) -> Vec<WindowObs> {
+pub fn parse_windows(text: &str, now: Timestamp, tz: &TimeZone) -> Vec<WindowObs> {
     let mut out: Vec<WindowObs> = Vec::new();
     for line in text.lines() {
         let line = line
@@ -226,13 +229,15 @@ fn clock(token: &str) -> Option<(u32, u32)> {
 }
 
 /// "Dec 24, 9pm (Asia/Qyzylorda)" as a time: local time, the year is the
-/// nearest future one, and the result must lie within `max` from `now`.
-fn parse_reset<Tz: TimeZone>(
+/// nearest future one, and the result must lie within `max` from `now`. A
+/// local time that a DST change skips moves forward by the gap; one that
+/// happens twice is the first of the two.
+fn parse_reset(
     text: &str,
-    now: DateTime<Utc>,
-    tz: &Tz,
-    max: Duration,
-) -> Option<DateTime<Utc>> {
+    now: Timestamp,
+    tz: &TimeZone,
+    max: SignedDuration,
+) -> Option<Timestamp> {
     let text = text.split('(').next().unwrap_or("");
     let mut tokens: Vec<String> = Vec::new();
     for t in text.split(|c: char| c.is_whitespace() || c == ',') {
@@ -254,38 +259,35 @@ fn parse_reset<Tz: TimeZone>(
         .iter()
         .find(|t| t.chars().all(|c| c.is_ascii_digit()))
         .and_then(|t| t.parse::<u32>().ok());
-    let local_now = now.with_timezone(tz);
-    let resolve = |date: NaiveDate| -> Option<DateTime<Utc>> {
-        let naive = date.and_hms_opt(hour, minute, 0)?;
-        Some(
-            tz.from_local_datetime(&naive)
-                .earliest()?
-                .with_timezone(&Utc),
-        )
-    };
+    let time_of_day = Time::new(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0).ok()?;
+    // jiff's default ("compatible") disambiguation.
+    let resolve =
+        |date: Date| -> Option<Timestamp> { tz.to_timestamp(date.to_datetime(time_of_day)).ok() };
     let at = match (month, day) {
         (Some(month), Some(day)) => {
-            let year = local_now.year();
+            let year = time::local_date(now, tz).year();
             (year..=year + 1)
-                .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day))
+                .filter_map(|y| {
+                    Date::new(y, i8::try_from(month).ok()?, i8::try_from(day).ok()?).ok()
+                })
                 .filter_map(resolve)
                 .find(|t| *t > now)?
         }
         (None, None) => {
-            let today = local_now.date_naive();
-            [today, today.succ_opt()?]
+            let today = time::local_date(now, tz);
+            [today, today.tomorrow().ok()?]
                 .into_iter()
                 .filter_map(resolve)
                 .find(|t| *t > now)?
         }
         _ => return None,
     };
-    (at > now && at - now <= max).then_some(at)
+    (at > now && at.duration_since(now) <= max).then_some(at)
 }
 
 /// Parse the JSON `claude -p /usage --output-format json` prints. Errors are
 /// ordinary failures; a `Reply::Violation` means the cost guard tripped.
-pub fn parse_reply<Tz: TimeZone>(json: &str, now: DateTime<Utc>, tz: &Tz) -> Result<Reply> {
+pub fn parse_reply(json: &str, now: Timestamp, tz: &TimeZone) -> Result<Reply> {
     let json = json.trim();
     let v: Value = serde_json::from_str(json)
         .or_else(|first| {
@@ -390,7 +392,8 @@ pub fn runner() -> Option<Claude> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disabled {
     pub reason: String,
-    pub at: DateTime<Utc>,
+    #[serde(with = "time::stored")]
+    pub at: Timestamp,
 }
 
 pub fn disabled(store: &Store) -> Result<Option<Disabled>> {
@@ -426,12 +429,12 @@ pub fn disabled_text(reason: &str) -> String {
 
 /// Run `/usage`, store the windows (a snapshot only when one changed) and
 /// apply the cost guard. A failed run stores nothing and returns the error.
-pub fn collect<Tz: TimeZone>(
+pub fn collect(
     store: &Store,
     runner: &dyn UsageRunner,
     notifier: &dyn Notifier,
-    now: DateTime<Utc>,
-    tz: &Tz,
+    now: Timestamp,
+    tz: &TimeZone,
 ) -> Result<Outcome> {
     if let Some(d) = disabled(store)? {
         return Ok(Outcome::Skipped(d.reason));
@@ -459,7 +462,7 @@ pub fn collect<Tz: TimeZone>(
                 added += 1;
             }
         }
-        store.set_meta(CHECKED_KEY, &jsonl::ts(now))?;
+        store.set_meta(CHECKED_KEY, &time::millis(now))?;
         Ok(added)
     })();
     match stored {
@@ -483,12 +486,12 @@ pub fn collect<Tz: TimeZone>(
 pub struct WindowState {
     pub window: String,
     pub used_pct: f64,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<Timestamp>,
 }
 
 impl WindowState {
     /// The window has reset since it was last observed.
-    fn is_reset(&self, now: DateTime<Utc>) -> bool {
+    fn is_reset(&self, now: Timestamp) -> bool {
         self.resets_at.is_some_and(|r| r <= now)
     }
 }
@@ -497,7 +500,7 @@ impl WindowState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeData {
     /// When `/usage` was last read.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
     pub windows: Vec<WindowState>,
     pub disabled: Option<Disabled>,
 }
@@ -514,15 +517,15 @@ fn order(window: &str) -> (u8, String) {
 /// `None` when nothing was collected and the source is not disabled.
 pub fn load(store: &Store) -> Result<Option<ClaudeData>> {
     let mut windows: Vec<WindowState> = Vec::new();
-    let mut newest: Option<DateTime<Utc>> = None;
+    let mut newest: Option<Timestamp> = None;
     for s in store.latest_snapshots(SOURCE)? {
-        if let Ok(t) = s.observed_at.parse::<DateTime<Utc>>() {
+        if let Some(t) = time::parse_stored(&s.observed_at) {
             newest = newest.max(Some(t));
         }
         windows.push(WindowState {
             window: s.window,
             used_pct: s.used_pct,
-            resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+            resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
         });
     }
     let disabled = disabled(store)?;
@@ -532,7 +535,7 @@ pub fn load(store: &Store) -> Result<Option<ClaudeData>> {
     windows.sort_by_key(|w| order(&w.window));
     let checked = store
         .get_meta(CHECKED_KEY)?
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        .and_then(|s| time::parse_stored(&s));
     Ok(Some(ClaudeData {
         last_seen: checked.max(newest),
         windows,
@@ -543,22 +546,22 @@ pub fn load(store: &Store) -> Result<Option<ClaudeData>> {
 impl ClaudeData {
     /// The percentage still describes the current window: before its reset
     /// time, or, when that is unknown, read within the window's length.
-    fn is_live(&self, w: &WindowState, now: DateTime<Utc>) -> bool {
+    fn is_live(&self, w: &WindowState, now: Timestamp) -> bool {
         match w.resets_at {
             Some(r) => r > now,
             None => self
                 .last_seen
-                .is_some_and(|s| now - s < window_len(&w.window)),
+                .is_some_and(|s| now.duration_since(s) < window_len(&w.window)),
         }
     }
 
-    fn live(&self, now: DateTime<Utc>) -> impl Iterator<Item = &WindowState> {
+    fn live(&self, now: Timestamp) -> impl Iterator<Item = &WindowState> {
         self.windows.iter().filter(move |w| self.is_live(w, now))
     }
 
     /// The window a Warning is about: the all-models week at 80%, else the
     /// Fable week at 90%.
-    fn warning_window(&self, now: DateTime<Utc>) -> Option<&WindowState> {
+    fn warning_window(&self, now: Timestamp) -> Option<&WindowState> {
         self.live(now)
             .find(|w| w.window == SEVEN_DAYS && w.used_pct >= WARN_PCT)
             .or_else(|| {
@@ -571,7 +574,7 @@ impl ClaudeData {
 /// Warning when the live all-models week is at 80% or more (or the Fable week
 /// at 90%); Critical when any live window is at 100%. The 5-hour window alone
 /// never gives a Warning. A disabled source has no level.
-pub fn level(d: &ClaudeData, now: DateTime<Utc>) -> Level {
+pub fn level(d: &ClaudeData, now: Timestamp) -> Level {
     if d.disabled.is_some() {
         Level::Ok
     } else if d.live(now).any(|w| w.used_pct >= 100.0) {
@@ -585,12 +588,13 @@ pub fn level(d: &ClaudeData, now: DateTime<Utc>) -> Level {
 
 /// Identifies the weekly cycle for alert deduplication: the start of the
 /// current 7-day window (reset time minus 7 days), else the given day.
-pub fn cycle_start(d: &ClaudeData, today: NaiveDate) -> NaiveDate {
+pub fn cycle_start(d: &ClaudeData, today: Date) -> Date {
     d.windows
         .iter()
         .find(|w| w.window == SEVEN_DAYS)
         .and_then(|w| w.resets_at)
-        .map_or(today, |r| (r - Duration::days(7)).date_naive())
+        .and_then(|r| r.checked_sub(WEEK).ok())
+        .map_or(today, time::utc_date)
 }
 
 /// "session", "week", "Fable week" for the status line.
@@ -625,27 +629,15 @@ fn long_label(window: &str) -> String {
 }
 
 /// A reset time: the clock today, "Dec 24 21:00" on another day.
-fn when_short<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
-    let (local, today) = (t.with_timezone(tz), now.with_timezone(tz));
-    if local.date_naive() == today.date_naive() {
-        local.format("%H:%M").to_string()
+fn when_short(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    if time::local_date(t, tz) == time::local_date(now, tz) {
+        time::clock(t, tz)
     } else {
-        local.format("%b %-d %H:%M").to_string()
+        time::month_day_clock(t, tz)
     }
 }
 
-fn window_text<Tz: TimeZone>(
-    w: &WindowState,
-    now: DateTime<Utc>,
-    tz: &Tz,
-    show_reset: bool,
-) -> String
-where
-    Tz::Offset: Display,
-{
+fn window_text(w: &WindowState, now: Timestamp, tz: &TimeZone, show_reset: bool) -> String {
     let name = short_label(&w.window);
     match w.resets_at {
         Some(r) if w.is_reset(now) => {
@@ -661,10 +653,7 @@ where
 }
 
 /// The Claude Code block of `status`, ending with a newline.
-pub fn render<Tz: TimeZone>(d: &ClaudeData, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn render(d: &ClaudeData, now: Timestamp, tz: &TimeZone) -> String {
     if let Some(off) = &d.disabled {
         return format!(
             "Claude Code: disabled ({}); re-enable with `agent-meter enable claude`\n",
@@ -689,8 +678,8 @@ where
         })
         .collect();
     let mut line = format!("Claude Code: {}", windows.join(", "));
-    if let Some(seen) = d.last_seen.filter(|s| now - *s > STALE_AFTER) {
-        line.push_str(&format!(", last seen {}", age(now - seen)));
+    if let Some(seen) = d.last_seen.filter(|s| now.duration_since(*s) > STALE_AFTER) {
+        line.push_str(&format!(", last seen {}", age(now.duration_since(seen))));
     }
     line.push('\n');
     match level(d, now) {
@@ -716,13 +705,10 @@ where
 }
 
 /// Toast text for a Warning or Critical level.
-pub fn alert_body<Tz: TimeZone>(d: &ClaudeData, level: Level, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn alert_body(d: &ClaudeData, level: Level, now: Timestamp, tz: &TimeZone) -> String {
     let reset = |w: &WindowState| {
         w.resets_at.map_or(String::new(), |r| {
-            format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+            format!(" (resets {})", time::weekday_clock(r, tz))
         })
     };
     if level == Level::Critical {
@@ -750,18 +736,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::FixedOffset;
+    use jiff::tz::offset;
     use std::cell::RefCell;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/claude_usage.json");
 
-    fn t(s: &str) -> DateTime<Utc> {
+    fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
 
     /// Asia/Qyzylorda, UTC+5.
-    fn kzt() -> FixedOffset {
-        FixedOffset::east_opt(5 * 3600).unwrap()
+    fn kzt() -> TimeZone {
+        TimeZone::fixed(offset(5))
     }
 
     /// 2026-12-20 04:00 local.
@@ -837,6 +823,28 @@ mod tests {
         assert_eq!(w[0].resets_at, None);
         assert_eq!(w[1].resets_at, None);
         assert_eq!(w[2].resets_at, Some(t("2026-12-25T00:00:00Z")));
+    }
+
+    #[test]
+    fn reset_times_around_a_dst_change() {
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let reset = |now: &str, when: &str| {
+            let line = format!("Current session: 10% used · resets {when}\n");
+            parse_windows(&line, t(now), &berlin)[0].resets_at
+        };
+        // 02:30 is skipped on 2027-03-28: it moves forward to 03:30 (+02:00).
+        for when in ["Mar 28, 2:30am", "2:30am"] {
+            assert_eq!(
+                reset("2027-03-27T23:00:00Z", when),
+                Some(t("2027-03-28T01:30:00Z")),
+                "{when}"
+            );
+        }
+        // 02:30 happens twice on 2027-10-31: the first one (+02:00) is meant.
+        assert_eq!(
+            reset("2027-10-30T23:00:00Z", "Oct 31, 2:30am"),
+            Some(t("2027-10-31T00:30:00Z"))
+        );
     }
 
     #[test]

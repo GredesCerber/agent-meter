@@ -14,11 +14,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 
 use crate::jsonl;
 use crate::store::{FileCursor, Store};
+use crate::time;
 
 pub const CLAUDE: &str = "claude";
 pub const CODEX: &str = "codex";
@@ -59,7 +62,7 @@ enum Item {
     /// Codex `turn_context`: the model used from here on.
     Model(String),
     Usage {
-        day: NaiveDate,
+        day: Date,
         /// De-duplication key (hash); lines with the same key count once.
         key: i64,
         /// Empty: use the model of the file's latest `turn_context`.
@@ -122,9 +125,9 @@ fn fnv(data: &str) -> i64 {
 
 // ---- parsing ---------------------------------------------------------------
 
-fn local_day<Tz: TimeZone>(ts: &str, tz: &Tz) -> Option<NaiveDate> {
-    let t = ts.parse::<DateTime<Utc>>().ok()?;
-    Some(t.with_timezone(tz).date_naive())
+fn local_day(ts: &str, tz: &TimeZone) -> Option<Date> {
+    let t = time::parse_stored(ts)?;
+    Some(time::local_date(t, tz))
 }
 
 #[derive(Deserialize)]
@@ -152,7 +155,7 @@ struct ClaudeUsage {
     cache_read_input_tokens: Option<u64>,
 }
 
-fn parse_claude<Tz: TimeZone>(line: &str, tz: &Tz) -> Option<Item> {
+fn parse_claude(line: &str, tz: &TimeZone) -> Option<Item> {
     if !line.contains("\"usage\"") {
         return None;
     }
@@ -219,7 +222,7 @@ struct CodexUsage {
     total_tokens: Option<u64>,
 }
 
-fn parse_codex<Tz: TimeZone>(line: &str, tz: &Tz) -> Option<Item> {
+fn parse_codex(line: &str, tz: &TimeZone) -> Option<Item> {
     if !line.contains("token_count") && !line.contains("turn_context") {
         return None;
     }
@@ -305,12 +308,12 @@ pub struct Summary {
     pub duplicates: usize,
 }
 
-fn scan<Tz: TimeZone>(
+fn scan(
     store: &Store,
     source: &str,
     dir: &Path,
-    now: DateTime<Utc>,
-    tz: &Tz,
+    now: Timestamp,
+    tz: &TimeZone,
     parse: &dyn Fn(&str) -> Option<Item>,
 ) -> Result<Summary> {
     let mut files = Vec::new();
@@ -319,8 +322,9 @@ fn scan<Tz: TimeZone>(
         files_total: files.len(),
         ..Summary::default()
     };
-    let today = now.with_timezone(tz).date_naive();
-    let oldest = today - Duration::days(KEEP_DAYS);
+    let today = time::local_date(now, tz);
+    let oldest = time::shift_days(today, -KEEP_DAYS);
+    let newest = time::shift_days(today, 1);
     for file in &files {
         // Hashed, so that no path of a transcript is stored.
         let key = format!("tok:{source}:{:016x}", fnv(&file.path.to_string_lossy()));
@@ -328,7 +332,7 @@ fn scan<Tz: TimeZone>(
             store.get_cursor(&key)?,
             file.size,
             file.mtime,
-            now.timestamp_millis(),
+            now.as_millisecond(),
             FIRST_RUN_DAYS,
         ) else {
             continue;
@@ -342,7 +346,7 @@ fn scan<Tz: TimeZone>(
         } else {
             store.token_model(&key)?
         };
-        let mut sums: HashMap<(NaiveDate, String), Counts> = HashMap::new();
+        let mut sums: HashMap<(Date, String), Counts> = HashMap::new();
         store.begin()?;
         let done = (|| -> Result<(usize, usize)> {
             let (mut records, mut duplicates) = (0, 0);
@@ -355,10 +359,10 @@ fn scan<Tz: TimeZone>(
                         model: own,
                         counts,
                     } => {
-                        if day < oldest || day > today + Duration::days(1) {
+                        if day < oldest || day > newest {
                             continue;
                         }
-                        if !store.claim_token_record(key, &day.to_string())? {
+                        if !store.claim_token_record(key, &time::day_key(day))? {
                             duplicates += 1;
                             continue;
                         }
@@ -373,7 +377,7 @@ fn scan<Tz: TimeZone>(
                 }
             }
             for ((day, name), counts) in &sums {
-                store.add_tokens(source, &day.to_string(), name, counts)?;
+                store.add_tokens(source, &time::day_key(*day), name, counts)?;
             }
             if let Some(m) = &model {
                 store.set_token_model(&key, m)?;
@@ -401,7 +405,7 @@ fn scan<Tz: TimeZone>(
             }
         }
     }
-    store.prune_tokens(&(today - Duration::days(KEEP_DAYS)).to_string())?;
+    store.prune_tokens(&time::day_key(oldest))?;
     Ok(summary)
 }
 
@@ -414,23 +418,13 @@ pub fn claude_dir() -> Option<PathBuf> {
     Some(home.join("projects"))
 }
 
-pub fn collect_claude<Tz: TimeZone>(
-    store: &Store,
-    dir: &Path,
-    now: DateTime<Utc>,
-    tz: &Tz,
-) -> Result<Summary> {
+pub fn collect_claude(store: &Store, dir: &Path, now: Timestamp, tz: &TimeZone) -> Result<Summary> {
     scan(store, CLAUDE, dir, now, tz, &|l| parse_claude(l, tz))
 }
 
 /// Reads the Codex session logs for tokens with its own cursors, independent
 /// of whichever source supplied the limits.
-pub fn collect_codex<Tz: TimeZone>(
-    store: &Store,
-    dir: &Path,
-    now: DateTime<Utc>,
-    tz: &Tz,
-) -> Result<Summary> {
+pub fn collect_codex(store: &Store, dir: &Path, now: Timestamp, tz: &TimeZone) -> Result<Summary> {
     scan(store, CODEX, dir, now, tz, &|l| parse_codex(l, tz))
 }
 
@@ -446,10 +440,10 @@ pub struct Totals {
 }
 
 /// `None` when nothing was counted in the last 7 days.
-pub fn load(store: &Store, source: &str, today: NaiveDate) -> Result<Option<Totals>> {
-    let from = today - Duration::days(6);
+pub fn load(store: &Store, source: &str, today: Date) -> Result<Option<Totals>> {
+    let from = time::shift_days(today, -6);
     let mut models: Vec<(String, u64)> = store
-        .token_totals(source, &from.to_string(), &today.to_string())?
+        .token_totals(source, &time::day_key(from), &time::day_key(today))?
         .into_iter()
         .map(|(m, c)| (m, c.headline()))
         .filter(|(_, h)| *h > 0)
@@ -459,7 +453,7 @@ pub fn load(store: &Store, source: &str, today: NaiveDate) -> Result<Option<Tota
     if week == 0 {
         return Ok(None);
     }
-    let day = today.to_string();
+    let day = time::day_key(today);
     let today_total = store
         .token_totals(source, &day, &day)?
         .iter()
@@ -537,7 +531,7 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         "2026-12-20T12:00:00Z".parse().unwrap()
     }
 
@@ -596,7 +590,7 @@ mod tests {
 
     #[test]
     fn claude_line_parsing() {
-        let tz = Utc;
+        let tz = TimeZone::UTC;
         let ok = claude_line(
             "m1",
             "r1",
@@ -674,7 +668,7 @@ mod tests {
         write(&a, &[m1.clone(), m1.clone(), m2.clone()]);
         // The same message again in another transcript (resumed session).
         write(&sub, std::slice::from_ref(&m1));
-        let s = collect_claude(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_claude(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!(
             (s.files_total, s.files_read, s.records, s.duplicates),
             (2, 2, 2, 2)
@@ -694,7 +688,7 @@ mod tests {
         assert_eq!(rows[0].1.cache_read, 1000);
 
         // Second run with nothing new reads nothing.
-        let s = collect_claude(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_claude(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!((s.files_read, s.records), (0, 0));
 
         // An appended message and a half-written line: only the complete one counts.
@@ -709,7 +703,7 @@ mod tests {
             0,
         );
         append(&a, &format!("{m3}\n{}", &m1[..40]));
-        let s = collect_claude(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_claude(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!((s.files_read, s.records), (1, 1));
         let t = load(&store, CLAUDE, "2026-12-20".parse().unwrap())
             .unwrap()
@@ -739,8 +733,8 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(20 * 86_400))
             .unwrap();
         drop(f);
-        let real_now = Utc::now();
-        let s = collect_claude(&store, &dir.0, real_now, &Utc).unwrap();
+        let real_now = Timestamp::now();
+        let s = collect_claude(&store, &dir.0, real_now, &TimeZone::UTC).unwrap();
         assert_eq!((s.files_total, s.files_read), (1, 0));
     }
 
@@ -774,7 +768,7 @@ mod tests {
                 ),
             ],
         );
-        let s = collect_claude(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_claude(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!(s.records, 1);
         store
             .add_tokens(
@@ -825,7 +819,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let p = dir.0.join("2026").join("12").join("20").join("s.jsonl");
         write(&p, &codex_events());
-        let s = collect_codex(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_codex(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!(s.records, 2);
         // (1000-800+100) + (2000-1500+200) = 300 + 700
         let t = load(&store, CODEX, "2026-12-20".parse().unwrap())
@@ -846,10 +840,10 @@ mod tests {
         let events = codex_events();
         let p = dir.0.join("a.jsonl");
         write(&p, &events[..2]);
-        collect_codex(&store, &dir.0, now(), &Utc).unwrap();
+        collect_codex(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         // Later events arrive without a new turn_context line.
         append(&p, &format!("{}\n", events[3]));
-        let s = collect_codex(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_codex(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!(s.records, 1);
         let t = load(&store, CODEX, "2026-12-20".parse().unwrap())
             .unwrap()
@@ -857,13 +851,13 @@ mod tests {
         assert_eq!(t.models, vec![("gpt-6.3-astra".to_string(), 1000)]);
         // A copy of the log (a forked session) adds nothing.
         write(&dir.0.join("b.jsonl"), &events);
-        let s = collect_codex(&store, &dir.0, now(), &Utc).unwrap();
+        let s = collect_codex(&store, &dir.0, now(), &TimeZone::UTC).unwrap();
         assert_eq!((s.records, s.duplicates), (0, 2));
         // No turn_context at all: the model is unknown.
         let other = Dir::new("codex3");
         write(&other.0.join("c.jsonl"), &events[3..]);
         let store2 = Store::open_in_memory().unwrap();
-        collect_codex(&store2, &other.0, now(), &Utc).unwrap();
+        collect_codex(&store2, &other.0, now(), &TimeZone::UTC).unwrap();
         let t = load(&store2, CODEX, "2026-12-20".parse().unwrap())
             .unwrap()
             .unwrap();
@@ -889,7 +883,7 @@ mod tests {
         store
             .add_tokens(CLAUDE, "2026-12-13", "haiku", &c(5_000_000))
             .unwrap();
-        let today: NaiveDate = "2026-12-20".parse().unwrap();
+        let today: Date = "2026-12-20".parse().unwrap();
         let t = load(&store, CLAUDE, today).unwrap().unwrap();
         // 7 days = the 13th is out, the 14th is in.
         assert_eq!((t.today, t.week), (610_000, 1_000_000));

@@ -12,11 +12,6 @@ all-features = true
 unmaintained = "workspace"
 unsound = "all"
 yanked = "deny"
-ignore = [
-    # chrono is unmaintained (no vulnerability, no safe upgrade). It is used across most
-    # modules; migrating to jiff is tracked in docs/STATUS.md. Re-check this entry then.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff tracked in docs/STATUS.md" },
-]
 
 [licenses]
 # Permissive licenses compatible with agent-meter's MIT license.

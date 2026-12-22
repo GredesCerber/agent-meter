@@ -2,13 +2,15 @@
 //! persistence wrapper).
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
 use crate::forecast::{Forecast, Level, Reach};
 use crate::notify::Notifier;
 use crate::store::Store;
+use crate::time;
 
 pub const STATE_KEY: &str = "alert:github";
 pub const TITLE: &str = "agent-meter: GitHub Actions";
@@ -19,14 +21,16 @@ pub const CLAUDE_TITLE: &str = "agent-meter: Claude Code";
 pub const ANTIGRAVITY_STATE_KEY: &str = "alert:antigravity";
 pub const ANTIGRAVITY_TITLE: &str = "agent-meter: Antigravity";
 /// How long an unchanged Warning/Critical level stays quiet.
-const REMINDER_AFTER: Duration = Duration::hours(24);
+const REMINDER_AFTER: SignedDuration = SignedDuration::from_hours(24);
 
 /// What was last announced (persisted as JSON in the meta table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertState {
-    pub cycle_start: NaiveDate,
+    #[serde(with = "time::stored_day")]
+    pub cycle_start: Date,
     pub level: Level,
-    pub notified_at: DateTime<Utc>,
+    #[serde(with = "time::stored")]
+    pub notified_at: Timestamp,
 }
 
 /// A notification that should be shown now.
@@ -39,8 +43,8 @@ pub struct Alert {
 pub fn decide(
     prev: Option<&AlertState>,
     level: Level,
-    cycle_start: NaiveDate,
-    now: DateTime<Utc>,
+    cycle_start: Date,
+    now: Timestamp,
 ) -> Option<Alert> {
     if level == Level::Ok {
         return None;
@@ -50,7 +54,9 @@ pub fn decide(
     let Some(prev) = prev.filter(|p| p.cycle_start == cycle_start) else {
         return alert;
     };
-    if level > prev.level || (level == prev.level && now - prev.notified_at >= REMINDER_AFTER) {
+    if level > prev.level
+        || (level == prev.level && now.duration_since(prev.notified_at) >= REMINDER_AFTER)
+    {
         alert
     } else {
         None
@@ -63,8 +69,8 @@ pub fn decide(
 pub fn next_state(
     prev: Option<&AlertState>,
     level: Level,
-    cycle_start: NaiveDate,
-    now: DateTime<Utc>,
+    cycle_start: Date,
+    now: Timestamp,
     notified: bool,
 ) -> AlertState {
     let kept = prev.filter(|p| p.cycle_start == cycle_start);
@@ -93,7 +99,8 @@ pub fn body(level: Level, f: &Forecast) -> String {
         budget_min
     );
     if let Reach::On(d) = f.reach_full {
-        text.push_str(&format!(" At the last 7 days' pace it runs out on {d}."));
+        let day = time::day_key(d);
+        text.push_str(&format!(" At the last 7 days' pace it runs out on {day}."));
     }
     text
 }
@@ -113,8 +120,8 @@ pub fn apply(
     notifier: &dyn Notifier,
     level: Level,
     forecast: &Forecast,
-    cycle_start: NaiveDate,
-    now: DateTime<Utc>,
+    cycle_start: Date,
+    now: Timestamp,
 ) -> Result<bool> {
     apply_keyed(
         store,
@@ -137,8 +144,8 @@ pub fn apply_keyed(
     title: &str,
     level: Level,
     text: &dyn Fn(Level) -> String,
-    cycle_start: NaiveDate,
-    now: DateTime<Utc>,
+    cycle_start: Date,
+    now: Timestamp,
 ) -> Result<bool> {
     let prev = load_state(store, key)?;
     let alert = decide(prev.as_ref(), level, cycle_start, now);
@@ -166,7 +173,7 @@ pub fn apply_once(
     key: &str,
     title: &str,
     text: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<bool> {
     if store.get_meta(key)?.is_some() {
         return Ok(false);
@@ -175,7 +182,7 @@ pub fn apply_once(
         eprintln!("agent-meter: warning: could not show notification: {e:#}");
         return Ok(false);
     }
-    store.set_meta(key, &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))?;
+    store.set_meta(key, &time::secs(now))?;
     Ok(true)
 }
 
@@ -204,10 +211,10 @@ mod tests {
         assert!(apply_once(&store, &rec, "alert:x:3", CODEX_TITLE, "t", at).unwrap());
     }
 
-    fn d(s: &str) -> NaiveDate {
+    fn d(s: &str) -> Date {
         s.parse().unwrap()
     }
-    fn t(s: &str) -> DateTime<Utc> {
+    fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
     fn state(level: Level, at: &str) -> AlertState {

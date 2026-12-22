@@ -9,11 +9,12 @@
 //! agent-meter never writes to the Codex folder itself and never reads
 //! `auth.json`; the app-server it starts may refresh Codex's own sign-in.
 
-use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::codex_rpc::{Credits, Limits};
@@ -21,6 +22,7 @@ use crate::forecast::Level;
 use crate::jsonl;
 use crate::status::age;
 use crate::store::{FileCursor, Store};
+use crate::time;
 
 pub const SOURCE: &str = "codex";
 /// Meta key holding the newest observation (`Latest`, JSON).
@@ -30,11 +32,12 @@ pub const SOURCE_KEY: &str = "codex:source";
 /// Meta key: the free reset credits (`Credits`, JSON) from the last app-server read.
 pub const CREDITS_KEY: &str = "codex:credits";
 /// A free reset that expires within this long is announced.
-const CREDIT_WARN: Duration = Duration::hours(48);
+const CREDIT_WARN: SignedDuration = SignedDuration::from_hours(48);
 /// Only files touched within this many days are scanned on the first run.
 const FIRST_RUN_DAYS: i64 = 35;
 /// An observation older than this is reported as "last seen".
-const STALE_AFTER: Duration = Duration::hours(6);
+const STALE_AFTER: SignedDuration = SignedDuration::from_hours(6);
+const WEEK: SignedDuration = SignedDuration::from_hours(168);
 const WARN_PCT: f64 = 80.0;
 pub const WEEKLY: &str = "weekly";
 
@@ -43,13 +46,13 @@ pub const WEEKLY: &str = "weekly";
 pub struct WindowObs {
     pub window: String,
     pub used_pct: f64,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<Timestamp>,
 }
 
 /// What one `token_count` line says about the limits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     pub plan: Option<String>,
     pub reached: Option<String>,
     pub windows: Vec<WindowObs>,
@@ -114,7 +117,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
     if limits.limit_id.as_deref().is_some_and(|id| id != SOURCE) {
         return None;
     }
-    let observed_at = parsed.timestamp?.parse::<DateTime<Utc>>().ok()?;
+    let observed_at = time::parse_stored(&parsed.timestamp?)?;
     let windows: Vec<WindowObs> = [limits.primary, limits.secondary]
         .into_iter()
         .flatten()
@@ -122,7 +125,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
             Some(WindowObs {
                 window: window_name(w.window_minutes?),
                 used_pct: w.used_percent?,
-                resets_at: w.resets_at.and_then(|s| DateTime::from_timestamp(s, 0)),
+                resets_at: w.resets_at.and_then(|s| Timestamp::from_second(s).ok()),
             })
         })
         .collect();
@@ -190,7 +193,8 @@ pub struct Summary {
 /// The newest observation overall (persisted in the meta table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latest {
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "time::stored")]
+    pub observed_at: Timestamp,
     pub plan: Option<String>,
     pub reached: Option<String>,
 }
@@ -235,13 +239,13 @@ fn store_events(store: &Store, events: &mut [Event]) -> Result<usize> {
 /// Read what is new under `sessions` and store it. All writes (snapshots and
 /// cursors) happen in one transaction after reading, so an interrupted run
 /// re-reads instead of losing data.
-pub fn collect(store: &Store, sessions: &Path, now: DateTime<Utc>) -> Result<Summary> {
+pub fn collect(store: &Store, sessions: &Path, now: Timestamp) -> Result<Summary> {
     let mut summary = Summary::default();
     let mut files = Vec::new();
     list_logs(sessions, &mut files);
     files.sort();
     summary.files_total = files.len();
-    let now_ms = now.timestamp_millis();
+    let now_ms = now.as_millisecond();
 
     let mut events = Vec::new();
     let mut cursors: Vec<(String, FileCursor)> = Vec::new();
@@ -297,7 +301,7 @@ pub fn collect(store: &Store, sessions: &Path, now: DateTime<Utc>) -> Result<Sum
 /// Store what the app-server reported: a snapshot per changed window, the
 /// plan, the "reached" flag and the free reset credits, in one transaction.
 /// Returns the number of new snapshots.
-pub fn store_live(store: &Store, limits: &Limits, now: DateTime<Utc>) -> Result<usize> {
+pub fn store_live(store: &Store, limits: &Limits, now: Timestamp) -> Result<usize> {
     store.begin()?;
     let stored = (|| -> Result<usize> {
         let mut added = 0;
@@ -351,7 +355,7 @@ pub fn collect_preferred(
     store: &Store,
     reader: Option<&dyn crate::codex_rpc::LimitsReader>,
     sessions: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Collected> {
     let live_error = match reader {
         None => "Codex CLI not found (set AGENT_METER_CODEX_PATH)".to_string(),
@@ -376,12 +380,12 @@ pub fn collect_preferred(
 pub struct WindowState {
     pub window: String,
     pub used_pct: f64,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<Timestamp>,
 }
 
 impl WindowState {
     /// The window has reset since it was last observed.
-    fn is_reset(&self, now: DateTime<Utc>) -> bool {
+    fn is_reset(&self, now: Timestamp) -> bool {
         self.resets_at.is_some_and(|r| r <= now)
     }
 }
@@ -391,7 +395,7 @@ impl WindowState {
 pub struct CodexData {
     pub plan: Option<String>,
     pub reached: Option<String>,
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
     pub windows: Vec<WindowState>,
     /// The newest data was read from the session logs, not the app-server.
     pub from_logs: bool,
@@ -406,7 +410,7 @@ pub fn load(store: &Store) -> Result<Option<CodexData>> {
         .map(|s| WindowState {
             window: s.window,
             used_pct: s.used_pct,
-            resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+            resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
         })
         .collect();
     if windows.is_empty() {
@@ -433,27 +437,20 @@ pub fn load(store: &Store) -> Result<Option<CodexData>> {
 
 /// Free resets that expire within 48 hours: (dedup key, toast text). The key
 /// holds the expiry time only; credit ids are never stored.
-pub fn expiring_credits<Tz: TimeZone>(
-    d: &CodexData,
-    now: DateTime<Utc>,
-    tz: &Tz,
-) -> Vec<(String, String)>
-where
-    Tz::Offset: Display,
-{
+pub fn expiring_credits(d: &CodexData, now: Timestamp, tz: &TimeZone) -> Vec<(String, String)> {
     if d.credits.available == 0 {
         return Vec::new();
     }
     d.credits
         .expires
         .iter()
-        .filter(|e| **e > now && **e - now < CREDIT_WARN)
+        .filter(|e| **e > now && e.duration_since(now) < CREDIT_WARN)
         .map(|e| {
             (
-                format!("alert:codex-credit:{}", e.timestamp()),
+                format!("alert:codex-credit:{}", time::epoch_secs(*e)),
                 format!(
                     "Codex: your free rate-limit reset expires {} — use it or lose it.",
-                    e.with_timezone(tz).format("%a %H:%M")
+                    time::weekday_clock(*e, tz)
                 ),
             )
         })
@@ -461,15 +458,12 @@ where
 }
 
 /// "1 free full reset available (expires Dec 26)", or `None` when there is none.
-fn credits_text<Tz: TimeZone>(c: &Credits, now: DateTime<Utc>, tz: &Tz) -> Option<String>
-where
-    Tz::Offset: Display,
-{
+fn credits_text(c: &Credits, now: Timestamp, tz: &TimeZone) -> Option<String> {
     if c.available == 0 {
         return None;
     }
     let next = c.expires.iter().find(|e| **e > now);
-    let date = |e: &DateTime<Utc>| e.with_timezone(tz).format("%b %-d").to_string();
+    let date = |e: &Timestamp| time::month_day(*e, tz);
     Some(match (c.available, next) {
         (1, Some(e)) => format!("1 free full reset available (expires {})", date(e)),
         (1, None) => "1 free full reset available".to_string(),
@@ -490,7 +484,7 @@ fn order(window: &str) -> (u8, String) {
 /// Warning when the weekly window is at 80% or more and not yet reset;
 /// Critical when any live window is at 100% or the latest event says the
 /// limit was reached. The 5-hour window alone never gives a Warning.
-pub fn level(d: &CodexData, now: DateTime<Utc>) -> Level {
+pub fn level(d: &CodexData, now: Timestamp) -> Level {
     let live: Vec<&WindowState> = d.windows.iter().filter(|w| !w.is_reset(now)).collect();
     // A "reached" flag is only current until any window resets: after a 5h
     // reset the user can work again even though the weekly window is live.
@@ -510,30 +504,24 @@ pub fn level(d: &CodexData, now: DateTime<Utc>) -> Level {
 
 /// Identifies the weekly cycle for alert deduplication: the start of the
 /// current weekly window (reset time minus 7 days), else the given day.
-pub fn cycle_start(d: &CodexData, today: chrono::NaiveDate) -> chrono::NaiveDate {
+pub fn cycle_start(d: &CodexData, today: Date) -> Date {
     d.windows
         .iter()
         .find(|w| w.window == WEEKLY)
         .and_then(|w| w.resets_at)
-        .map_or(today, |r| (r - Duration::days(7)).date_naive())
+        .and_then(|r| r.checked_sub(WEEK).ok())
+        .map_or(today, time::utc_date)
 }
 
-pub fn when<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
-    let (local, today) = (t.with_timezone(tz), now.with_timezone(tz));
-    if local.date_naive() == today.date_naive() {
-        local.format("%H:%M").to_string()
+pub fn when(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    if time::local_date(t, tz) == time::local_date(now, tz) {
+        time::clock(t, tz)
     } else {
-        local.format("%Y-%m-%d %H:%M").to_string()
+        time::date_clock(t, tz)
     }
 }
 
-fn window_text<Tz: TimeZone>(w: &WindowState, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+fn window_text(w: &WindowState, now: Timestamp, tz: &TimeZone) -> String {
     match w.resets_at {
         Some(r) if r <= now => format!(
             "{} 0% since reset at {}, no session since",
@@ -551,10 +539,7 @@ where
 }
 
 /// The Codex block of `status`, ending with a newline.
-pub fn render<Tz: TimeZone>(d: &CodexData, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn render(d: &CodexData, now: Timestamp, tz: &TimeZone) -> String {
     let head = match &d.plan {
         Some(p) => format!("Codex (plan: {p}): "),
         None => "Codex: ".to_string(),
@@ -567,8 +552,8 @@ where
     if d.from_logs {
         line.push_str(", from session logs");
     }
-    if let Some(seen) = d.last_seen.filter(|s| now - *s > STALE_AFTER) {
-        line.push_str(&format!(", last seen {}", age(now - seen)));
+    if let Some(seen) = d.last_seen.filter(|s| now.duration_since(*s) > STALE_AFTER) {
+        line.push_str(&format!(", last seen {}", age(now.duration_since(seen))));
     }
     line.push('\n');
     match level(d, now) {
@@ -590,13 +575,10 @@ fn label(window: &str) -> String {
 }
 
 /// Toast text for a Warning or Critical level.
-pub fn alert_body<Tz: TimeZone>(d: &CodexData, level: Level, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn alert_body(d: &CodexData, level: Level, now: Timestamp, tz: &TimeZone) -> String {
     let reset = |w: &WindowState| {
         w.resets_at.map_or(String::new(), |r| {
-            format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+            format!(" (resets {})", time::weekday_clock(r, tz))
         })
     };
     let live = d.windows.iter().filter(|w| !w.is_reset(now));
@@ -623,11 +605,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::FixedOffset;
+    use jiff::tz::offset;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/codex_session.jsonl");
 
-    fn t(s: &str) -> DateTime<Utc> {
+    fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
 
@@ -639,8 +621,8 @@ mod tests {
         dir
     }
 
-    fn msk() -> FixedOffset {
-        FixedOffset::east_opt(3 * 3600).unwrap()
+    fn msk() -> TimeZone {
+        TimeZone::fixed(offset(3))
     }
 
     #[test]
@@ -664,7 +646,7 @@ mod tests {
         assert_eq!(first.windows[0].used_pct, 2.0);
         assert_eq!(
             first.windows[0].resets_at,
-            DateTime::from_timestamp(1797717679, 0)
+            Timestamp::from_second(1797717679).ok()
         );
         assert_eq!(first.windows[1].window, "weekly");
         // primary null: only the weekly window.
@@ -684,7 +666,7 @@ mod tests {
 
     #[test]
     fn cursor_planning() {
-        let day = Duration::days(1).num_milliseconds();
+        let day = SignedDuration::from_hours(24).as_millis() as i64;
         let now = 100 * day;
         let c = FileCursor {
             size: 100,
@@ -1060,7 +1042,7 @@ mod tests {
             got[0].0,
             format!(
                 "alert:codex-credit:{}",
-                t("2026-12-20T20:00:00Z").timestamp()
+                t("2026-12-20T20:00:00Z").as_second()
             )
         );
         assert_eq!(

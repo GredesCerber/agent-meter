@@ -7,7 +7,8 @@
 //! - public repositories and self-hosted runners are free;
 //! - every job is rounded up to a whole minute.
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 
 /// Price of one Linux minute; also the unit of "Linux-equivalent minutes".
 pub const LINUX_EQ: f64 = 0.006;
@@ -89,11 +90,11 @@ pub fn classify<S: AsRef<str>>(labels: &[S]) -> Runner {
 
 /// `ceil((completed - started) / 60s)`; 0 when a timestamp is missing or the
 /// duration is not positive (skipped jobs).
-pub fn billable_minutes(started: Option<DateTime<Utc>>, completed: Option<DateTime<Utc>>) -> u32 {
+pub fn billable_minutes(started: Option<Timestamp>, completed: Option<Timestamp>) -> u32 {
     let (Some(start), Some(end)) = (started, completed) else {
         return 0;
     };
-    let secs = (end - start).num_seconds();
+    let secs = end.duration_since(start).as_secs();
     if secs <= 0 {
         return 0;
     }
@@ -114,19 +115,16 @@ pub fn linux_equivalent_minutes(usd: f64) -> f64 {
 }
 
 /// Calendar month (UTC) containing `day`: `(first day, first day of next month)`.
-pub fn cycle_for(day: NaiveDate) -> (NaiveDate, NaiveDate) {
-    let start = day.with_day(1).expect("day 1 exists in every month");
-    let end = start
-        .checked_add_months(Months::new(1))
-        .expect("date in range");
-    (start, end)
+pub fn cycle_for(day: Date) -> (Date, Date) {
+    let start = day.first_of_month();
+    (start, start.saturating_add(1.month()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn t(s: &str) -> Option<DateTime<Utc>> {
+    fn t(s: &str) -> Option<Timestamp> {
         Some(s.parse().unwrap())
     }
 
@@ -251,7 +249,7 @@ mod tests {
 
     #[test]
     fn cycle_bounds_across_month_lengths() {
-        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let d = jiff::civil::date;
         assert_eq!(cycle_for(d(2026, 12, 19)), (d(2026, 12, 1), d(2027, 1, 1)));
         assert_eq!(cycle_for(d(2026, 11, 30)), (d(2026, 11, 1), d(2026, 12, 1)));
         assert_eq!(cycle_for(d(2027, 2, 10)), (d(2027, 2, 1), d(2027, 3, 1)));

@@ -5,7 +5,6 @@
 //! read; the output carries no account details and only limits are stored.
 
 use std::ffi::OsString;
-use std::fmt::Display;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,7 +12,9 @@ use std::sync::mpsc;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,6 +22,7 @@ use crate::codex::when;
 use crate::forecast::Level;
 use crate::status::age;
 use crate::store::{Snapshot, Store};
+use crate::time;
 
 pub const SOURCE: &str = "antigravity";
 /// Meta key: display names of the buckets (JSON), from the last good run.
@@ -30,7 +32,7 @@ pub const QUOTA_STATE_KEY: &str = "antigravity:quota_state";
 /// Meta key: when the quota was last read successfully.
 pub const CHECKED_KEY: &str = "antigravity:quota_checked";
 const TIMEOUT: StdDuration = StdDuration::from_secs(120);
-const STALE_AFTER: Duration = Duration::hours(6);
+const STALE_AFTER: SignedDuration = SignedDuration::from_hours(6);
 const WARN_PCT: f64 = 80.0;
 
 /// One limit bucket of the CLI's report.
@@ -41,7 +43,7 @@ pub struct Bucket {
     /// Short label: the window ("weekly", "five hour"), else the bucket name.
     pub label: String,
     pub remaining_fraction: f64,
-    pub reset_time: Option<DateTime<Utc>>,
+    pub reset_time: Option<Timestamp>,
 }
 
 fn pick<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a Value> {
@@ -101,9 +103,8 @@ pub fn parse_usage(json: &str) -> Result<Vec<Bucket>> {
                 .map(|w| w.replace(['_', '-'], " "))
                 .or(name)
                 .unwrap_or_else(|| id.clone());
-            let reset_time = text(b, &["reset_time", "resetTime"])
-                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                .map(|t| t.with_timezone(&Utc));
+            let reset_time =
+                text(b, &["reset_time", "resetTime"]).and_then(|s| time::parse_stored(&s));
             out.push(Bucket {
                 group: group.clone(),
                 id,
@@ -228,10 +229,6 @@ pub enum QuotaOutcome {
     },
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BucketMeta {
     id: String,
@@ -245,12 +242,12 @@ fn used_pct(fraction: f64) -> f64 {
 }
 
 /// Snapshots only when a bucket's value or reset time changed.
-fn store_buckets(store: &Store, buckets: &[Bucket], now: DateTime<Utc>) -> Result<usize> {
-    let observed_at = ts(now);
+fn store_buckets(store: &Store, buckets: &[Bucket], now: Timestamp) -> Result<usize> {
+    let observed_at = time::millis(now);
     let mut added = 0;
     for b in buckets {
         let used = used_pct(b.remaining_fraction);
-        let resets_at = b.reset_time.map(ts);
+        let resets_at = b.reset_time.map(time::millis);
         let prev = store.snapshot_before(SOURCE, &b.id, &observed_at)?;
         let same = prev.is_some_and(|p| p.used_pct == used && p.resets_at == resets_at);
         if !same
@@ -276,7 +273,7 @@ fn store_buckets(store: &Store, buckets: &[Bucket], now: DateTime<Utc>) -> Resul
         })
         .collect();
     store.set_meta(BUCKETS_KEY, &serde_json::to_string(&meta)?)?;
-    store.set_meta(CHECKED_KEY, &ts(now))?;
+    store.set_meta(CHECKED_KEY, &time::millis(now))?;
     store.set_meta(QUOTA_STATE_KEY, "ok")?;
     Ok(added)
 }
@@ -286,7 +283,7 @@ fn store_buckets(store: &Store, buckets: &[Bucket], now: DateTime<Utc>) -> Resul
 pub fn collect_quota(
     store: &Store,
     runner: Option<&dyn UsageRunner>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<QuotaOutcome> {
     let Some(runner) = runner else {
         store.set_meta(QUOTA_STATE_KEY, "missing")?;
@@ -331,11 +328,11 @@ pub struct BucketState {
     pub group: String,
     pub label: String,
     pub used_pct: f64,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<Timestamp>,
 }
 
 impl BucketState {
-    fn is_reset(&self, now: DateTime<Utc>) -> bool {
+    fn is_reset(&self, now: Timestamp) -> bool {
         self.resets_at.is_some_and(|r| r <= now)
     }
 }
@@ -343,7 +340,7 @@ impl BucketState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaData {
     pub state: QuotaState,
-    pub checked: Option<DateTime<Utc>>,
+    pub checked: Option<Timestamp>,
     pub buckets: Vec<BucketState>,
 }
 
@@ -369,14 +366,14 @@ pub fn load(store: &Store) -> Result<Option<QuotaData>> {
                 label: m.map_or_else(|| s.window.clone(), |m| m.label.clone()),
                 id: s.window,
                 used_pct: s.used_pct,
-                resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+                resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
             }
         })
         .collect();
     buckets.sort_by(|a, b| (&a.group, &a.id).cmp(&(&b.group, &b.id)));
     let checked = store
         .get_meta(CHECKED_KEY)?
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        .and_then(|s| time::parse_stored(&s));
     Ok(Some(QuotaData {
         state,
         checked,
@@ -391,7 +388,7 @@ impl QuotaData {
 }
 
 /// Warning when a live (not yet reset) bucket is at 80% or more, Critical at 100%.
-pub fn level(d: &QuotaData, now: DateTime<Utc>) -> Level {
+pub fn level(d: &QuotaData, now: Timestamp) -> Level {
     let worst = d
         .buckets
         .iter()
@@ -408,7 +405,7 @@ pub fn level(d: &QuotaData, now: DateTime<Utc>) -> Level {
 }
 
 /// The most used live bucket (the one an alert is about).
-fn worst_live(d: &QuotaData, now: DateTime<Utc>) -> Option<&BucketState> {
+fn worst_live(d: &QuotaData, now: Timestamp) -> Option<&BucketState> {
     d.buckets
         .iter()
         .filter(|b| !b.is_reset(now))
@@ -417,16 +414,13 @@ fn worst_live(d: &QuotaData, now: DateTime<Utc>) -> Option<&BucketState> {
 
 /// Identifies the cycle for alert deduplication: the reset day of the worst
 /// live bucket, else the given day.
-pub fn cycle_start(d: &QuotaData, now: DateTime<Utc>, today: NaiveDate) -> NaiveDate {
+pub fn cycle_start(d: &QuotaData, now: Timestamp, today: Date) -> Date {
     worst_live(d, now)
         .and_then(|b| b.resets_at)
-        .map_or(today, |r| r.date_naive())
+        .map_or(today, time::utc_date)
 }
 
-fn entry<Tz: TimeZone>(b: &BucketState, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+fn entry(b: &BucketState, now: Timestamp, tz: &TimeZone) -> String {
     let name = format!("{} {}", b.group, b.label);
     match b.resets_at {
         Some(r) if r <= now => format!("{name} 0% since reset at {}", when(r, now, tz)),
@@ -440,10 +434,7 @@ where
 }
 
 /// The quota lines of `status`, ending with a newline.
-pub fn render<Tz: TimeZone>(d: &QuotaData, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn render(d: &QuotaData, now: Timestamp, tz: &TimeZone) -> String {
     if d.state == QuotaState::NotAvailable {
         return "Antigravity quota: not available (install the Antigravity CLI)\n".to_string();
     }
@@ -458,8 +449,8 @@ where
     if d.state == QuotaState::Failed {
         parts.push("last check failed".to_string());
     }
-    if let Some(c) = d.checked.filter(|c| now - *c > STALE_AFTER) {
-        parts.push(format!("last checked {}", age(now - c)));
+    if let Some(c) = d.checked.filter(|c| now.duration_since(*c) > STALE_AFTER) {
+        parts.push(format!("last checked {}", age(now.duration_since(c))));
     }
     let mut out = format!("Antigravity quota: {}\n", parts.join("; "));
     match level(d, now) {
@@ -473,15 +464,12 @@ where
 }
 
 /// Toast text for a Warning or Critical level.
-pub fn alert_body<Tz: TimeZone>(d: &QuotaData, level: Level, now: DateTime<Utc>, tz: &Tz) -> String
-where
-    Tz::Offset: Display,
-{
+pub fn alert_body(d: &QuotaData, level: Level, now: Timestamp, tz: &TimeZone) -> String {
     let Some(b) = worst_live(d, now) else {
         return "An Antigravity limit is running low.".to_string();
     };
     let reset = b.resets_at.map_or(String::new(), |r| {
-        format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+        format!(" (resets {})", time::weekday_clock(r, tz))
     });
     if level == Level::Critical {
         format!("{} {} limit used up{reset}.", b.group, b.label)
@@ -501,17 +489,17 @@ pub fn runner() -> Option<Agy> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::FixedOffset;
+    use jiff::tz::offset;
     use std::path::Path;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/agy_usage.json");
 
-    fn t(s: &str) -> DateTime<Utc> {
+    fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
 
-    fn msk() -> FixedOffset {
-        FixedOffset::east_opt(3 * 3600).unwrap()
+    fn msk() -> TimeZone {
+        TimeZone::fixed(offset(3))
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -657,7 +645,7 @@ mod tests {
         let q = load(&store).unwrap().unwrap();
         assert_eq!(q.state, QuotaState::Failed);
         assert_eq!(q.buckets.len(), 1);
-        let text = render(&q, n("2026-12-19T13:00:00Z"), &Utc);
+        let text = render(&q, n("2026-12-19T13:00:00Z"), &TimeZone::UTC);
         assert!(text.contains("last check failed"), "{text}");
     }
 
@@ -669,7 +657,7 @@ mod tests {
         assert_eq!(out, QuotaOutcome::NotAvailable);
         let q = load(&store).unwrap().unwrap();
         assert_eq!(
-            render(&q, t("2026-12-19T10:00:00Z"), &Utc),
+            render(&q, t("2026-12-19T10:00:00Z"), &TimeZone::UTC),
             "Antigravity quota: not available (install the Antigravity CLI)\n"
         );
         assert_eq!(level(&q, t("2026-12-19T10:00:00Z")), Level::Ok);
@@ -717,19 +705,19 @@ mod tests {
         let now = t("2026-12-19T18:00:00Z");
         let d = data(95.0, "2026-12-19T12:00:00Z");
         assert_eq!(level(&d, now), Level::Ok);
-        let s = render(&d, now, &Utc);
+        let s = render(&d, now, &TimeZone::UTC);
         assert!(s.contains("0% since reset at 12:00"), "{s}");
         assert!(!s.contains("WARNING"));
 
         let mut d = data(10.0, "2026-12-21T21:09:00Z");
         d.checked = Some(t("2026-12-19T10:00:00Z"));
-        assert!(render(&d, now, &Utc).contains("last checked 8 h ago"));
+        assert!(render(&d, now, &TimeZone::UTC).contains("last checked 8 h ago"));
     }
 
     #[test]
     fn cycle_changes_with_the_reset_day() {
         let now = t("2026-12-19T18:00:00Z");
-        let today: NaiveDate = "2026-12-19".parse().unwrap();
+        let today: Date = "2026-12-19".parse().unwrap();
         let d = data(90.0, "2026-12-21T21:09:00Z");
         assert_eq!(cycle_start(&d, now, today), "2026-12-21".parse().unwrap());
         let d = data(90.0, "2026-12-19T12:00:00Z");

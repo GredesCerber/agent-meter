@@ -4,15 +4,17 @@
 //! the numbers are round and the names are obviously fake. Nothing here reads
 //! a real source, a database or the clock: the output is deterministic.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
 use crate::{StatusData, agy, antigravity, claude, codex, codex_rpc, tokens};
 
-fn t(s: &str) -> DateTime<Utc> {
+fn t(s: &str) -> Timestamp {
     s.parse().expect("valid demo timestamp")
 }
 
-fn d(s: &str) -> NaiveDate {
+fn d(s: &str) -> Date {
     s.parse().expect("valid demo date")
 }
 
@@ -20,7 +22,7 @@ fn d(s: &str) -> NaiveDate {
 pub fn status_data() -> StatusData {
     let now = t("2026-12-19T18:00:00Z");
     // 12 quiet days, then a week of heavier CI: the forecast runs out early.
-    let mut daily: Vec<(NaiveDate, f64)> = (1..=12)
+    let mut daily: Vec<(Date, f64)> = (1..=12)
         .map(|day| (d(&format!("2026-12-{day:02}")), 0.30))
         .collect();
     let recent = [0.9, 0.9, 0.6, 0.6, 0.8, 0.8, 0.8];
@@ -127,7 +129,7 @@ pub fn status_data() -> StatusData {
 
 /// The `status` text and exit code for the demo data.
 pub fn render() -> (String, u8) {
-    crate::render_status(&status_data(), &Utc)
+    crate::render_status(&status_data(), &TimeZone::UTC)
 }
 
 #[cfg(test)]
