@@ -20,6 +20,7 @@ mod schedule;
 mod secret;
 mod status;
 mod store;
+mod time;
 mod tokens;
 
 use std::path::PathBuf;
@@ -236,12 +237,13 @@ fn run_collect(store: &Store, sources: &[Source]) -> bool {
 fn collect_github(store: &Store) -> Result<()> {
     let started = Instant::now();
     let now = Utc::now();
-    let (cycle_start, _) = billing::cycle_for(now.date_naive());
+    let (cycle_start, _) = billing::cycle_for(time::utc_date(now));
     let client = github::Client::new(github::token()?);
     let summary = collect::collect(&client, store, cycle_start, &Prices::default(), now)?;
     println!(
-        "Collected GitHub Actions since {cycle_start}: {} private repos scanned, {} public skipped, \
+        "Collected GitHub Actions since {}: {} private repos scanned, {} public skipped, \
          {} runs ({} unchanged), {} jobs stored; {} API calls in {:.1}s",
+        time::day_key(cycle_start),
         summary.private_scanned,
         summary.public_repos,
         summary.runs_seen,
@@ -456,8 +458,8 @@ struct StatusData {
 impl StatusData {
     fn load(store: &Store) -> Result<Self> {
         let now = Utc::now();
-        let (cycle_start, cycle_end) = billing::cycle_for(now.date_naive());
-        let today = now.with_timezone(&Local).date_naive();
+        let (cycle_start, cycle_end) = billing::cycle_for(time::utc_date(now));
+        let today = time::local_date(now, &Local);
         Ok(Self {
             now,
             cycle_start,
@@ -469,7 +471,7 @@ impl StatusData {
             collected_at: collect::get_collected(store, "github")?,
             codex: codex::load(store)?,
             codex_collected: collect::get_collected(store, codex::SOURCE)?.is_some(),
-            antigravity: antigravity::load(store, now.with_timezone(&Local).date_naive())?,
+            antigravity: antigravity::load(store, today)?,
             claude: claude::load(store)?,
             // A token problem must not hide the limits: it just shows no line.
             claude_tokens: tokens::load(store, tokens::CLAUDE, today).unwrap_or(None),
@@ -597,7 +599,7 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Codex)
         && let Some(c) = &data.codex
     {
-        let today = data.now.with_timezone(&Local).date_naive();
+        let today = time::local_date(data.now, &Local);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,
@@ -622,7 +624,7 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Antigravity)
         && let Some(q) = data.antigravity.as_ref().and_then(|a| a.quota.as_ref())
     {
-        let today = data.now.with_timezone(&Local).date_naive();
+        let today = time::local_date(data.now, &Local);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,
@@ -639,7 +641,7 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
     if sources.contains(&Source::Claude)
         && let Some(c) = &data.claude
     {
-        let today = data.now.with_timezone(&Local).date_naive();
+        let today = time::local_date(data.now, &Local);
         if let Err(e) = alert::apply_keyed(
             store,
             notifier,

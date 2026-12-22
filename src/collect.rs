@@ -6,6 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use crate::billing::{self, Prices};
 use crate::github::{GithubApi, Job};
 use crate::store::{JobRow, RunRow, Store};
+use crate::time;
 
 /// Legacy key from before per-source timestamps; still written and read for GitHub.
 pub const COLLECTED_AT_KEY: &str = "github_collected_at";
@@ -16,10 +17,7 @@ pub fn collected_key(source: &str) -> String {
 }
 
 pub fn set_collected(store: &Store, source: &str, at: DateTime<Utc>) -> Result<()> {
-    store.set_meta(
-        &collected_key(source),
-        &at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    )
+    store.set_meta(&collected_key(source), &time::secs(at))
 }
 
 /// When `source` was last collected; GitHub falls back to the legacy key.
@@ -28,7 +26,7 @@ pub fn get_collected(store: &Store, source: &str) -> Result<Option<DateTime<Utc>
     if raw.is_none() && source == "github" {
         raw = store.get_meta(COLLECTED_AT_KEY)?;
     }
-    Ok(raw.and_then(|s| s.parse().ok()))
+    Ok(raw.and_then(|s| time::parse_stored(&s)))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -72,10 +70,8 @@ pub fn job_row(repo: &str, run_name: Option<&str>, job: &Job, prices: &Prices) -
             .or_else(|| run_name.map(str::to_string)),
         os: runner.os.as_str().to_string(),
         free: runner.free,
-        started_at: job
-            .started_at
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        completed_at: completed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        started_at: job.started_at.map(time::secs),
+        completed_at: time::secs(completed),
         billable_minutes: i64::from(minutes),
         cost_usd: billing::cost(minutes, runner, prices),
         conclusion: job.conclusion.clone(),
@@ -89,7 +85,7 @@ pub fn collect(
     prices: &Prices,
     now: DateTime<Utc>,
 ) -> Result<Summary> {
-    let seen_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let seen_at = time::secs(now);
     let mut summary = Summary::default();
     for repo in api.repos()? {
         store.upsert_repo(&repo.full_name, repo.private, repo.archived, &seen_at)?;

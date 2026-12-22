@@ -27,6 +27,7 @@ use crate::notify::Notifier;
 use crate::proc;
 use crate::status::age;
 use crate::store::Store;
+use crate::time;
 
 pub const SOURCE: &str = "claude";
 /// Meta key: JSON `Disabled`, present while the source is switched off.
@@ -254,7 +255,6 @@ fn parse_reset<Tz: TimeZone>(
         .iter()
         .find(|t| t.chars().all(|c| c.is_ascii_digit()))
         .and_then(|t| t.parse::<u32>().ok());
-    let local_now = now.with_timezone(tz);
     let resolve = |date: NaiveDate| -> Option<DateTime<Utc>> {
         let naive = date.and_hms_opt(hour, minute, 0)?;
         Some(
@@ -265,14 +265,14 @@ fn parse_reset<Tz: TimeZone>(
     };
     let at = match (month, day) {
         (Some(month), Some(day)) => {
-            let year = local_now.year();
+            let year = time::local_date(now, tz).year();
             (year..=year + 1)
                 .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day))
                 .filter_map(resolve)
                 .find(|t| *t > now)?
         }
         (None, None) => {
-            let today = local_now.date_naive();
+            let today = time::local_date(now, tz);
             [today, today.succ_opt()?]
                 .into_iter()
                 .filter_map(resolve)
@@ -390,6 +390,7 @@ pub fn runner() -> Option<Claude> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disabled {
     pub reason: String,
+    #[serde(with = "time::stored")]
     pub at: DateTime<Utc>,
 }
 
@@ -459,7 +460,7 @@ pub fn collect<Tz: TimeZone>(
                 added += 1;
             }
         }
-        store.set_meta(CHECKED_KEY, &jsonl::ts(now))?;
+        store.set_meta(CHECKED_KEY, &time::millis(now))?;
         Ok(added)
     })();
     match stored {
@@ -516,13 +517,13 @@ pub fn load(store: &Store) -> Result<Option<ClaudeData>> {
     let mut windows: Vec<WindowState> = Vec::new();
     let mut newest: Option<DateTime<Utc>> = None;
     for s in store.latest_snapshots(SOURCE)? {
-        if let Ok(t) = s.observed_at.parse::<DateTime<Utc>>() {
+        if let Some(t) = time::parse_stored(&s.observed_at) {
             newest = newest.max(Some(t));
         }
         windows.push(WindowState {
             window: s.window,
             used_pct: s.used_pct,
-            resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+            resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
         });
     }
     let disabled = disabled(store)?;
@@ -532,7 +533,7 @@ pub fn load(store: &Store) -> Result<Option<ClaudeData>> {
     windows.sort_by_key(|w| order(&w.window));
     let checked = store
         .get_meta(CHECKED_KEY)?
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        .and_then(|s| time::parse_stored(&s));
     Ok(Some(ClaudeData {
         last_seen: checked.max(newest),
         windows,
@@ -590,7 +591,7 @@ pub fn cycle_start(d: &ClaudeData, today: NaiveDate) -> NaiveDate {
         .iter()
         .find(|w| w.window == SEVEN_DAYS)
         .and_then(|w| w.resets_at)
-        .map_or(today, |r| (r - Duration::days(7)).date_naive())
+        .map_or(today, |r| time::utc_date(r - Duration::days(7)))
 }
 
 /// "session", "week", "Fable week" for the status line.
@@ -629,11 +630,10 @@ fn when_short<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> St
 where
     Tz::Offset: Display,
 {
-    let (local, today) = (t.with_timezone(tz), now.with_timezone(tz));
-    if local.date_naive() == today.date_naive() {
-        local.format("%H:%M").to_string()
+    if time::local_date(t, tz) == time::local_date(now, tz) {
+        time::clock(t, tz)
     } else {
-        local.format("%b %-d %H:%M").to_string()
+        time::month_day_clock(t, tz)
     }
 }
 
@@ -722,7 +722,7 @@ where
 {
     let reset = |w: &WindowState| {
         w.resets_at.map_or(String::new(), |r| {
-            format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+            format!(" (resets {})", time::weekday_clock(r, tz))
         })
     };
     if level == Level::Critical {

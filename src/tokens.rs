@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::jsonl;
 use crate::store::{FileCursor, Store};
+use crate::time;
 
 pub const CLAUDE: &str = "claude";
 pub const CODEX: &str = "codex";
@@ -123,8 +124,8 @@ fn fnv(data: &str) -> i64 {
 // ---- parsing ---------------------------------------------------------------
 
 fn local_day<Tz: TimeZone>(ts: &str, tz: &Tz) -> Option<NaiveDate> {
-    let t = ts.parse::<DateTime<Utc>>().ok()?;
-    Some(t.with_timezone(tz).date_naive())
+    let t = time::parse_stored(ts)?;
+    Some(time::local_date(t, tz))
 }
 
 #[derive(Deserialize)]
@@ -319,7 +320,7 @@ fn scan<Tz: TimeZone>(
         files_total: files.len(),
         ..Summary::default()
     };
-    let today = now.with_timezone(tz).date_naive();
+    let today = time::local_date(now, tz);
     let oldest = today - Duration::days(KEEP_DAYS);
     for file in &files {
         // Hashed, so that no path of a transcript is stored.
@@ -358,7 +359,7 @@ fn scan<Tz: TimeZone>(
                         if day < oldest || day > today + Duration::days(1) {
                             continue;
                         }
-                        if !store.claim_token_record(key, &day.to_string())? {
+                        if !store.claim_token_record(key, &time::day_key(day))? {
                             duplicates += 1;
                             continue;
                         }
@@ -373,7 +374,7 @@ fn scan<Tz: TimeZone>(
                 }
             }
             for ((day, name), counts) in &sums {
-                store.add_tokens(source, &day.to_string(), name, counts)?;
+                store.add_tokens(source, &time::day_key(*day), name, counts)?;
             }
             if let Some(m) = &model {
                 store.set_token_model(&key, m)?;
@@ -401,7 +402,7 @@ fn scan<Tz: TimeZone>(
             }
         }
     }
-    store.prune_tokens(&(today - Duration::days(KEEP_DAYS)).to_string())?;
+    store.prune_tokens(&time::day_key(today - Duration::days(KEEP_DAYS)))?;
     Ok(summary)
 }
 
@@ -449,7 +450,7 @@ pub struct Totals {
 pub fn load(store: &Store, source: &str, today: NaiveDate) -> Result<Option<Totals>> {
     let from = today - Duration::days(6);
     let mut models: Vec<(String, u64)> = store
-        .token_totals(source, &from.to_string(), &today.to_string())?
+        .token_totals(source, &time::day_key(from), &time::day_key(today))?
         .into_iter()
         .map(|(m, c)| (m, c.headline()))
         .filter(|(_, h)| *h > 0)
@@ -459,7 +460,7 @@ pub fn load(store: &Store, source: &str, today: NaiveDate) -> Result<Option<Tota
     if week == 0 {
         return Ok(None);
     }
-    let day = today.to_string();
+    let day = time::day_key(today);
     let today_total = store
         .token_totals(source, &day, &day)?
         .iter()

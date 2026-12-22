@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,6 +21,7 @@ use crate::codex::when;
 use crate::forecast::Level;
 use crate::status::age;
 use crate::store::{Snapshot, Store};
+use crate::time;
 
 pub const SOURCE: &str = "antigravity";
 /// Meta key: display names of the buckets (JSON), from the last good run.
@@ -228,10 +229,6 @@ pub enum QuotaOutcome {
     },
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BucketMeta {
     id: String,
@@ -246,11 +243,11 @@ fn used_pct(fraction: f64) -> f64 {
 
 /// Snapshots only when a bucket's value or reset time changed.
 fn store_buckets(store: &Store, buckets: &[Bucket], now: DateTime<Utc>) -> Result<usize> {
-    let observed_at = ts(now);
+    let observed_at = time::millis(now);
     let mut added = 0;
     for b in buckets {
         let used = used_pct(b.remaining_fraction);
-        let resets_at = b.reset_time.map(ts);
+        let resets_at = b.reset_time.map(time::millis);
         let prev = store.snapshot_before(SOURCE, &b.id, &observed_at)?;
         let same = prev.is_some_and(|p| p.used_pct == used && p.resets_at == resets_at);
         if !same
@@ -276,7 +273,7 @@ fn store_buckets(store: &Store, buckets: &[Bucket], now: DateTime<Utc>) -> Resul
         })
         .collect();
     store.set_meta(BUCKETS_KEY, &serde_json::to_string(&meta)?)?;
-    store.set_meta(CHECKED_KEY, &ts(now))?;
+    store.set_meta(CHECKED_KEY, &time::millis(now))?;
     store.set_meta(QUOTA_STATE_KEY, "ok")?;
     Ok(added)
 }
@@ -369,14 +366,14 @@ pub fn load(store: &Store) -> Result<Option<QuotaData>> {
                 label: m.map_or_else(|| s.window.clone(), |m| m.label.clone()),
                 id: s.window,
                 used_pct: s.used_pct,
-                resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+                resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
             }
         })
         .collect();
     buckets.sort_by(|a, b| (&a.group, &a.id).cmp(&(&b.group, &b.id)));
     let checked = store
         .get_meta(CHECKED_KEY)?
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        .and_then(|s| time::parse_stored(&s));
     Ok(Some(QuotaData {
         state,
         checked,
@@ -420,7 +417,7 @@ fn worst_live(d: &QuotaData, now: DateTime<Utc>) -> Option<&BucketState> {
 pub fn cycle_start(d: &QuotaData, now: DateTime<Utc>, today: NaiveDate) -> NaiveDate {
     worst_live(d, now)
         .and_then(|b| b.resets_at)
-        .map_or(today, |r| r.date_naive())
+        .map_or(today, time::utc_date)
 }
 
 fn entry<Tz: TimeZone>(b: &BucketState, now: DateTime<Utc>, tz: &Tz) -> String
@@ -481,7 +478,7 @@ where
         return "An Antigravity limit is running low.".to_string();
     };
     let reset = b.resets_at.map_or(String::new(), |r| {
-        format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+        format!(" (resets {})", time::weekday_clock(r, tz))
     });
     if level == Level::Critical {
         format!("{} {} limit used up{reset}.", b.group, b.label)

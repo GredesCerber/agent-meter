@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::secret::Secret;
+use crate::time;
 
 const API: &str = "https://api.github.com";
 pub const PER_PAGE: usize = 100;
@@ -101,7 +102,7 @@ pub fn rate_limit_message(
     let when = reset
         .and_then(|r| r.parse::<i64>().ok())
         .and_then(|secs| DateTime::from_timestamp(secs, 0))
-        .map(|t| format!("resets at {} UTC", t.format("%Y-%m-%d %H:%M:%S")))
+        .map(|t| format!("resets at {} UTC", time::utc_date_time(t)))
         .unwrap_or_else(|| "reset time unknown".to_string());
     Some(format!(
         "GitHub API rate limit exceeded ({when}); try again after that"
@@ -218,7 +219,7 @@ impl GithubApi for Client {
                 .get::<RunsPage>(
                     &format!("/repos/{repo}/actions/runs"),
                     &[
-                        ("created", format!(">={created_since}")),
+                        ("created", format!(">={}", time::day_key(created_since))),
                         ("per_page", PER_PAGE.to_string()),
                         ("page", page.to_string()),
                     ],

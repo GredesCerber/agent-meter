@@ -21,6 +21,7 @@ use crate::forecast::Level;
 use crate::jsonl;
 use crate::status::age;
 use crate::store::{FileCursor, Store};
+use crate::time;
 
 pub const SOURCE: &str = "codex";
 /// Meta key holding the newest observation (`Latest`, JSON).
@@ -190,6 +191,7 @@ pub struct Summary {
 /// The newest observation overall (persisted in the meta table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latest {
+    #[serde(with = "time::stored")]
     pub observed_at: DateTime<Utc>,
     pub plan: Option<String>,
     pub reached: Option<String>,
@@ -406,7 +408,7 @@ pub fn load(store: &Store) -> Result<Option<CodexData>> {
         .map(|s| WindowState {
             window: s.window,
             used_pct: s.used_pct,
-            resets_at: s.resets_at.and_then(|r| r.parse().ok()),
+            resets_at: s.resets_at.and_then(|r| time::parse_stored(&r)),
         })
         .collect();
     if windows.is_empty() {
@@ -450,10 +452,10 @@ where
         .filter(|e| **e > now && **e - now < CREDIT_WARN)
         .map(|e| {
             (
-                format!("alert:codex-credit:{}", e.timestamp()),
+                format!("alert:codex-credit:{}", time::epoch_secs(*e)),
                 format!(
                     "Codex: your free rate-limit reset expires {} — use it or lose it.",
-                    e.with_timezone(tz).format("%a %H:%M")
+                    time::weekday_clock(*e, tz)
                 ),
             )
         })
@@ -469,7 +471,7 @@ where
         return None;
     }
     let next = c.expires.iter().find(|e| **e > now);
-    let date = |e: &DateTime<Utc>| e.with_timezone(tz).format("%b %-d").to_string();
+    let date = |e: &DateTime<Utc>| time::month_day(*e, tz);
     Some(match (c.available, next) {
         (1, Some(e)) => format!("1 free full reset available (expires {})", date(e)),
         (1, None) => "1 free full reset available".to_string(),
@@ -515,18 +517,17 @@ pub fn cycle_start(d: &CodexData, today: chrono::NaiveDate) -> chrono::NaiveDate
         .iter()
         .find(|w| w.window == WEEKLY)
         .and_then(|w| w.resets_at)
-        .map_or(today, |r| (r - Duration::days(7)).date_naive())
+        .map_or(today, |r| time::utc_date(r - Duration::days(7)))
 }
 
 pub fn when<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
 where
     Tz::Offset: Display,
 {
-    let (local, today) = (t.with_timezone(tz), now.with_timezone(tz));
-    if local.date_naive() == today.date_naive() {
-        local.format("%H:%M").to_string()
+    if time::local_date(t, tz) == time::local_date(now, tz) {
+        time::clock(t, tz)
     } else {
-        local.format("%Y-%m-%d %H:%M").to_string()
+        time::date_clock(t, tz)
     }
 }
 
@@ -596,7 +597,7 @@ where
 {
     let reset = |w: &WindowState| {
         w.resets_at.map_or(String::new(), |r| {
-            format!(" (resets {})", r.with_timezone(tz).format("%a %H:%M"))
+            format!(" (resets {})", time::weekday_clock(r, tz))
         })
     };
     let live = d.windows.iter().filter(|w| !w.is_reset(now));

@@ -4,6 +4,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
 use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
+use crate::time;
 
 const TOP_REPOS: usize = 10;
 
@@ -33,9 +34,9 @@ pub fn evaluate(input: &StatusInput<'_>) -> Option<Evaluation> {
     let collected = input.collected_at?;
     // Forecast from the day of the last collect: days without data must not
     // dilute the burn rate and silently weaken the warning.
-    let today = collected.date_naive().clamp(
+    let today = time::utc_date(collected).clamp(
         input.cycle_start,
-        input.now.date_naive().max(input.cycle_start),
+        time::utc_date(input.now).max(input.cycle_start),
     );
     let forecast = forecast(&Input {
         daily: input.daily,
@@ -70,7 +71,8 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
     let mut out = String::new();
     out.push_str(&format!(
         "GitHub Actions, billing cycle {} to {} (UTC)\n",
-        input.cycle_start, last_day
+        time::day_key(input.cycle_start),
+        time::day_key(last_day)
     ));
     out.push_str("Estimate from job timings; GitHub's billing page is authoritative.\n\n");
 
@@ -134,7 +136,7 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
 fn reach_text(r: Reach) -> String {
     match r {
         Reach::Reached => "reached".to_string(),
-        Reach::On(d) => d.to_string(),
+        Reach::On(d) => time::day_key(d),
         Reach::NotThisCycle => "not this cycle".to_string(),
         Reach::NoBurn => "no recent usage".to_string(),
     }

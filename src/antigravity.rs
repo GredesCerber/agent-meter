@@ -12,12 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::agy::{self, QuotaData};
 use crate::forecast::Level;
 use crate::store::Store;
+use crate::time;
 
 pub const SOURCE: &str = "antigravity";
 /// Meta key: "ok", "missing" or "unavailable" after the last collect.
@@ -33,18 +34,6 @@ pub fn db_path() -> Option<PathBuf> {
             .join("antigravity")
             .join("conversation_summaries.db"),
     )
-}
-
-/// Parse "2026-11-25 05:26:00.4581433+00:00" (also with `T`, or without an
-/// offset, which is read as UTC).
-pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    let s = s.trim().replacen(' ', "T", 1);
-    if let Ok(t) = DateTime::parse_from_rfc3339(&s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f")
-        .ok()
-        .map(|n| n.and_utc())
 }
 
 /// The two columns this module cares about, per conversation.
@@ -83,10 +72,14 @@ pub fn daily<Tz: TimeZone>(
 ) -> BTreeMap<NaiveDate, (i64, i64)> {
     let mut out: BTreeMap<NaiveDate, (i64, i64)> = BTreeMap::new();
     for row in rows {
-        let Some(t) = row.last_modified.as_deref().and_then(parse_time) else {
+        let Some(t) = row
+            .last_modified
+            .as_deref()
+            .and_then(time::parse_antigravity)
+        else {
             continue;
         };
-        let day = t.with_timezone(tz).date_naive();
+        let day = time::local_date(t, tz);
         if day >= from {
             let e = out.entry(day).or_default();
             e.0 += 1;
@@ -122,7 +115,7 @@ pub fn collect<Tz: TimeZone>(
             return Ok(Outcome::Unavailable(format!("{e:#}")));
         }
     };
-    let today = now.with_timezone(tz).date_naive();
+    let today = time::local_date(now, tz);
     let from = today - Duration::days(RECOMPUTE_DAYS);
     let days: Vec<(NaiveDate, i64, i64)> = daily(&rows, tz, from)
         .into_iter()
@@ -267,19 +260,19 @@ mod tests {
 
     #[test]
     fn parses_real_style_timestamps() {
-        let t = parse_time("2026-11-25 05:26:00.4581433+00:00").unwrap();
+        let t = time::parse_antigravity("2026-11-25 05:26:00.4581433+00:00").unwrap();
         assert_eq!(
             t,
             "2026-11-25T05:26:00.458143300Z"
                 .parse::<DateTime<Utc>>()
                 .unwrap()
         );
-        assert!(parse_time("2026-11-25T05:26:00+03:00").is_some());
+        assert!(time::parse_antigravity("2026-11-25T05:26:00+03:00").is_some());
         assert_eq!(
-            parse_time("2026-11-25 05:26:00").unwrap(),
+            time::parse_antigravity("2026-11-25 05:26:00").unwrap(),
             "2026-11-25T05:26:00Z".parse::<DateTime<Utc>>().unwrap()
         );
-        assert!(parse_time("garbage").is_none());
+        assert!(time::parse_antigravity("garbage").is_none());
     }
 
     #[test]

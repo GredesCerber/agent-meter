@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::codex::{WindowObs, window_name};
 use crate::proc;
+use crate::time;
 
 /// Environment variable overriding the location of the Codex CLI.
 pub const PATH_ENV: &str = "AGENT_METER_CODEX_PATH";
@@ -56,6 +57,7 @@ pub fn request_line(method: &str, id: Option<u64>, params: Option<Value>) -> Res
 pub struct Credits {
     pub available: u32,
     /// Expiry of each available credit, earliest first. Ids are never kept.
+    #[serde(with = "time::stored_list")]
     pub expires: Vec<DateTime<Utc>>,
 }
 

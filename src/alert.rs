@@ -9,6 +9,7 @@ use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
 use crate::forecast::{Forecast, Level, Reach};
 use crate::notify::Notifier;
 use crate::store::Store;
+use crate::time;
 
 pub const STATE_KEY: &str = "alert:github";
 pub const TITLE: &str = "agent-meter: GitHub Actions";
@@ -26,6 +27,7 @@ const REMINDER_AFTER: Duration = Duration::hours(24);
 pub struct AlertState {
     pub cycle_start: NaiveDate,
     pub level: Level,
+    #[serde(with = "time::stored")]
     pub notified_at: DateTime<Utc>,
 }
 
@@ -93,7 +95,8 @@ pub fn body(level: Level, f: &Forecast) -> String {
         budget_min
     );
     if let Reach::On(d) = f.reach_full {
-        text.push_str(&format!(" At the last 7 days' pace it runs out on {d}."));
+        let day = time::day_key(d);
+        text.push_str(&format!(" At the last 7 days' pace it runs out on {day}."));
     }
     text
 }
@@ -175,7 +178,7 @@ pub fn apply_once(
         eprintln!("agent-meter: warning: could not show notification: {e:#}");
         return Ok(false);
     }
-    store.set_meta(key, &now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))?;
+    store.set_meta(key, &time::secs(now))?;
     Ok(true)
 }
 

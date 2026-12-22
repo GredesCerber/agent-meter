@@ -8,14 +8,10 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::store::{FileCursor, Snapshot, Store};
-
-/// RFC 3339 UTC with milliseconds, the format of stored timestamps.
-pub fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
+use crate::time;
 
 pub fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
@@ -90,8 +86,8 @@ pub fn store_if_changed(
     used_pct: f64,
     resets_at: Option<DateTime<Utc>>,
 ) -> Result<bool> {
-    let observed_at = ts(observed_at);
-    let resets_at = resets_at.map(ts);
+    let observed_at = time::millis(observed_at);
+    let resets_at = resets_at.map(time::millis);
     let prev = store.snapshot_before(source, window, &observed_at)?;
     if prev.is_some_and(|p| p.used_pct == used_pct && p.resets_at == resets_at) {
         return Ok(false);
