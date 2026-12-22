@@ -122,9 +122,24 @@ pub mod stored_day {
 
 // ---- dates ------------------------------------------------------------------
 
-/// The system time zone. An error rather than a silent fall back to UTC.
+/// The system time zone. If Windows (or `TZ`) gives none jiff can use, fall back to
+/// UTC with a visible warning instead of failing: GitHub figures and alerts do not
+/// need local time, and a wrong-but-labelled zone beats no status or alerts at all.
 pub fn system_zone() -> Result<TimeZone> {
-    TimeZone::try_system().context("cannot determine the local time zone")
+    Ok(zone_or_utc(
+        TimeZone::try_system().context("cannot determine the local time zone"),
+        |msg| eprintln!("agent-meter: warning: {msg}"),
+    ))
+}
+
+fn zone_or_utc(found: Result<TimeZone>, warn: impl FnOnce(String)) -> TimeZone {
+    match found {
+        Ok(tz) => tz,
+        Err(e) => {
+            warn(format!("{e:#}; times and local days are shown in UTC"));
+            TimeZone::UTC
+        }
+    }
 }
 
 /// The calendar day of `t` in `tz`.
@@ -192,6 +207,22 @@ pub fn utc_date_time(t: Timestamp) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_zone_falls_back_to_utc_with_a_warning() {
+        let mut warned = String::new();
+        let tz = zone_or_utc(Err(anyhow::anyhow!("no zone")), |m| warned = m);
+        assert_eq!(tz, TimeZone::UTC);
+        assert!(
+            warned.contains("no zone") && warned.contains("UTC"),
+            "{warned}"
+        );
+
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let mut called = false;
+        assert_eq!(zone_or_utc(Ok(berlin.clone()), |_| called = true), berlin);
+        assert!(!called);
+    }
     use crate::alert::AlertState;
     use crate::claude::Disabled;
     use crate::codex::Latest;

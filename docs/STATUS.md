@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-21, Claude
+Updated: 2026-12-22, Claude
 
 ## Goal
 Build agent-meter v1: a local tool that shows GitHub Actions minutes for every repository of the account plus Claude Code, Codex and Google Antigravity usage, forecasts when each budget runs out, and warns early.
@@ -54,7 +54,7 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 
 
 ## In progress
-- Nothing open.
+- chrono -> jiff migration - branch `refactor/jiff`, Claude; PR to be merged once CI is green (until 2026-12-25 the user allows merging this wave's PRs without a separate "да").
 
 ## Done recently
 - 2026-12-21 Dependency hardening (practices review, plan approved by the user): Rust pinned to 1.100.1; `.cargo/config.toml` `[registry] global-min-publish-age = "3 days"` (respected from Cargo 1.100; checked: a fresh resolve skips smallvec 1.16.7, published 45 h earlier); `deny.toml` + cargo-deny in CI via `scripts/ci.sh` (Linux job; covers the Windows target too); release profile `panic = "abort"`; `scripts/check.ps1` fast check for the Stop hook. GitHub Actions pinned by commit SHA. Full CI passed locally in WSL (ci-wsl.ps1, commit e445fce: fmt, clippy, 158 tests, cargo-deny) before the push.
@@ -81,9 +81,9 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - Collect failures in the hidden scheduled task are only visible via the task's exit code; store the last error per source and show it in `status`.
 - An "unavailable" Antigravity DB (e.g. locked) hides previously collected activity in `status`.
 - If Codex `resets_at` jitters across midnight UTC, the alert cycle key changes and may re-toast.
+- An idle Codex 5h window (0% used) reports a rolling reset time (now + 5 h), so every collect stores a new snapshot; a few consecutive identical snapshots also exist from the old logs/app-server flapping. Harmless, but the table grows; treat a moving reset at 0% as unchanged.
 
 ## Open questions
-- `chrono` is unmaintained (RUSTSEC-2026-0543, no vulnerability, no safe upgrade); it is ignored in `deny.toml` with a reason. Migrate to `jiff` (recommended by the advisory)? It touches most modules; needs the user's decision.
 - GUI toolkit question from the practices review (Tauri vs Slint/egui): agent-meter has no GUI and does not use the Tauri framework; `tauri-winrt-notification` is only a toast library. Nothing to switch unless a tray UI is wanted.
 
 ## Decisions
@@ -103,6 +103,8 @@ Build agent-meter v1: a local tool that shows GitHub Actions minutes for every r
 - 2026-12-20 - Claude limits from `claude -p /usage --output-format json` (checked: total_cost_usd 0, num_turns 0); Codex from `codex app-server` with a hard allowlist of three JSON-RPC methods (initialize, initialized, account/rateLimits/read).
 - 2026-12-21 - Supply chain: new crate versions must be at least 3 days old (Cargo `global-min-publish-age`); `Cargo.lock` committed and every cargo command in CI uses `--locked`; cargo-deny gates licenses (permissive list; MPL-2.0 allowed only for `option-ext`, file-level copyleft, unmodified), sources (crates.io only) and RustSec advisories. No cargo-audit, cargo-vet, Miri, SBOM or PGO.
 - 2026-12-21 - `scripts/ci.sh` is the full CI (GitHub Linux job and local WSL via the agent setup's ci-wsl.ps1); `scripts/check.ps1` is the fast check run by the Stop hook - changing it needs the user's "да".
+- 2026-12-22 - chrono replaced by jiff 1.1 (user's request). All stored and displayed time formats live in `src/time.rs`, pinned by characterization tests written on chrono first; instant arithmetic uses SignedDuration (Span with day units on timestamps would panic under panic = "abort"). Unknown system zone -> warning + UTC.
+- 2026-12-22 - Until 2026-12-25 the agent may merge this wave's PRs into main without a separate "да" once checks are green (user, via the dispatcher chat); releases and anything that deploys still need the user's "да".
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
 ## Next steps
