@@ -1,6 +1,6 @@
 [package]
 name = "agent-meter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Know before you hit the limit: live Claude Code, Codex and Antigravity limits and a GitHub Actions run-out forecast, with Windows alerts and zero tokens spent"
