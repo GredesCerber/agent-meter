@@ -14,6 +14,9 @@ use crate::time;
 
 const API: &str = "https://api.github.com";
 pub const PER_PAGE: usize = 100;
+/// GitHub returns at most this many runs when the list is filtered, here by
+/// `created` (docs: "List workflow runs for a repository").
+pub const RUNS_CAP: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Repo {
@@ -94,14 +97,23 @@ pub trait GithubApi {
 }
 
 /// Fetch pages until one is shorter than `per_page`.
-pub fn paginate<T>(per_page: usize, mut page: impl FnMut(u32) -> Result<Vec<T>>) -> Result<Vec<T>> {
+pub fn paginate<T>(per_page: usize, page: impl FnMut(u32) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    paginate_up_to(per_page, usize::MAX, page)
+}
+
+/// [`paginate`], but ask for no further page once `max` items have arrived.
+fn paginate_up_to<T>(
+    per_page: usize,
+    max: usize,
+    mut page: impl FnMut(u32) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
     let mut all = Vec::new();
     let mut n = 1;
     loop {
         let items = page(n)?;
         let short = items.len() < per_page;
         all.extend(items);
-        if short {
+        if short || all.len() >= max {
             return Ok(all);
         }
         n += 1;
@@ -233,7 +245,7 @@ impl GithubApi for Client {
     }
 
     fn runs(&self, repo: &str, created_since: Date) -> Result<Vec<Run>> {
-        paginate(PER_PAGE, |page| {
+        paginate_up_to(PER_PAGE, RUNS_CAP, |page| {
             Ok(self
                 .get::<RunsPage>(
                     &format!("/repos/{repo}/actions/runs"),
@@ -335,6 +347,17 @@ mod tests {
         .unwrap();
         assert_eq!(all, vec![1, 2, 3, 4, 5]);
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn pagination_stops_at_the_cap() {
+        let mut calls = 0;
+        let all = paginate_up_to(2, 4, |_| {
+            calls += 1;
+            Ok(vec![0, 0])
+        })
+        .unwrap();
+        assert_eq!((all.len(), calls), (4, 2));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{self, Prices};
-use crate::github::{GithubApi, Job};
+use crate::github::{GithubApi, Job, RUNS_CAP, Run};
 use crate::store::{JobRow, RunRow, Store};
 use crate::time;
 use crate::tokens;
@@ -112,20 +112,40 @@ pub struct Summary {
     pub runs_skipped: usize,
     /// Finished runs fetched again because their stored cost was doubtful.
     pub runs_rechecked: usize,
+    /// Such runs whose request failed; they are tried again next time.
+    pub rechecks_failed: usize,
     pub jobs_stored: usize,
     /// Private repos whose API calls failed: (repo, short error).
     pub failed: Vec<(String, String)>,
+    /// Private repos whose run list reached GitHub's cap.
+    pub capped: Vec<String>,
 }
 
 impl Summary {
     /// The part of the data that is missing although the collect succeeded.
     pub fn problem(&self) -> Option<String> {
-        let (_, error) = self.failed.first()?;
-        Some(format!(
-            "{} of {} private repos failed and were skipped; first error: {error}",
-            self.failed.len(),
-            self.private_scanned
-        ))
+        let mut parts = Vec::new();
+        if let Some((_, error)) = self.failed.first() {
+            parts.push(format!(
+                "{} of {} private repos failed and were skipped; first error: {error}",
+                self.failed.len(),
+                self.private_scanned
+            ));
+        }
+        if !self.capped.is_empty() {
+            parts.push(format!(
+                "GitHub lists at most {RUNS_CAP} runs per repo; older runs of {} may be missing, \
+                 so the estimate may be too low",
+                self.capped.join(", ")
+            ));
+        }
+        if self.rechecks_failed > 0 {
+            parts.push(format!(
+                "{} older run(s) could not be checked again, so the estimate may be too high",
+                self.rechecks_failed
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -201,7 +221,12 @@ pub fn collect(
         summary.private_scanned += 1;
         store.begin()?;
         match collect_repo(api, store, &repo.full_name, since, prices, &mut summary) {
-            Ok(()) => store.commit()?,
+            Ok(doubtful) => {
+                store.commit()?;
+                for run in &doubtful {
+                    recheck(api, store, &repo.full_name, run, prices, &mut summary)?;
+                }
+            }
             Err(e) => {
                 store.rollback();
                 summary
@@ -222,6 +247,8 @@ pub fn collect(
     Ok(summary)
 }
 
+/// Store what is new in a repository. Returns the finished runs whose stored
+/// jobs need another look.
 fn collect_repo(
     api: &dyn GithubApi,
     store: &Store,
@@ -229,46 +256,92 @@ fn collect_repo(
     since: Date,
     prices: &Prices,
     summary: &mut Summary,
-) -> Result<()> {
-    for run in api.runs(repo, since)? {
+) -> Result<Vec<Run>> {
+    let runs = api.runs(repo, since)?;
+    if runs.len() >= RUNS_CAP {
+        summary.capped.push(repo.to_string());
+    }
+    let mut doubtful = Vec::new();
+    for run in runs {
         summary.runs_seen += 1;
-        if store.run_is_done(repo, run.id, run.run_attempt)? {
-            if summary.runs_rechecked >= MAX_RECHECKS
-                || !store.run_has_doubtful_jobs(repo, run.id)?
-            {
-                summary.runs_skipped += 1;
-                continue;
-            }
+        if !store.run_is_done(repo, run.id, run.run_attempt)? {
+            summary.jobs_stored += fetch_run(api, store, repo, &run, prices)?;
+        } else if store.run_has_doubtful_jobs(repo, run.id)? {
+            doubtful.push(run);
+        } else {
+            summary.runs_skipped += 1;
+        }
+    }
+    Ok(doubtful)
+}
+
+/// Fetch a finished run again to correct its jobs, in its own transaction: a
+/// correction that fails must hold up neither new data nor other corrections.
+fn recheck(
+    api: &dyn GithubApi,
+    store: &Store,
+    repo: &str,
+    run: &Run,
+    prices: &Prices,
+    summary: &mut Summary,
+) -> Result<()> {
+    if summary.runs_rechecked + summary.rechecks_failed >= MAX_RECHECKS {
+        summary.runs_skipped += 1;
+        return Ok(());
+    }
+    store.begin()?;
+    match fetch_run(api, store, repo, run, prices) {
+        Ok(jobs) => {
+            store.commit()?;
             summary.runs_rechecked += 1;
+            summary.jobs_stored += jobs;
         }
-        for job in api.jobs(repo, run.id)? {
-            if let Some(row) = job_row(repo, run.name.as_deref(), &job, prices) {
-                store.upsert_job(&row)?;
-                summary.jobs_stored += 1;
-            }
+        Err(_) => {
+            store.rollback();
+            summary.rechecks_failed += 1;
         }
-        store.settle_doubtful_jobs(repo, run.id)?;
-        store.upsert_run(&RunRow {
-            repo: repo.to_string(),
-            run_id: run.id,
-            run_attempt: run.run_attempt,
-            status: run.status.clone(),
-            workflow: run.name.clone(),
-            created_at: run.created_at.clone(),
-        })?;
     }
     Ok(())
+}
+
+/// Fetch and store the jobs of one run; returns how many were stored.
+fn fetch_run(
+    api: &dyn GithubApi,
+    store: &Store,
+    repo: &str,
+    run: &Run,
+    prices: &Prices,
+) -> Result<usize> {
+    let mut stored = 0;
+    for job in api.jobs(repo, run.id)? {
+        if let Some(row) = job_row(repo, run.name.as_deref(), &job, prices) {
+            store.upsert_job(&row)?;
+            stored += 1;
+        }
+    }
+    store.settle_doubtful_jobs(repo, run.id)?;
+    store.upsert_run(&RunRow {
+        repo: repo.to_string(),
+        run_id: run.id,
+        run_attempt: run.run_attempt,
+        status: run.status.clone(),
+        workflow: run.name.clone(),
+        created_at: run.created_at.clone(),
+    })?;
+    Ok(stored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::{JobsPage, Repo, Run};
+    use crate::github::{JobsPage, Repo};
     use crate::store::FileCursor;
     use std::cell::Cell;
 
     struct Fake {
         fail_repos: Vec<String>,
+        /// Runs whose jobs request fails.
+        fail_runs: Vec<i64>,
         repos: Vec<Repo>,
         runs: Vec<Run>,
         jobs: Vec<Job>,
@@ -285,8 +358,11 @@ mod tests {
             }
             Ok(self.runs.clone())
         }
-        fn jobs(&self, _: &str, _: i64) -> Result<Vec<Job>> {
+        fn jobs(&self, _: &str, run_id: i64) -> Result<Vec<Job>> {
             self.job_calls.set(self.job_calls.get() + 1);
+            if self.fail_runs.contains(&run_id) {
+                anyhow::bail!("HTTP 500");
+            }
             Ok(self.jobs.clone())
         }
     }
@@ -296,6 +372,7 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/github_jobs.json")).unwrap();
         Fake {
             fail_repos: vec![],
+            fail_runs: vec![],
             repos: vec![
                 Repo {
                     full_name: "o/private".into(),
@@ -435,6 +512,62 @@ mod tests {
                 .daily_costs(since, "2027-01-01".parse().unwrap())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failing_recheck_does_not_block_new_data_or_other_rechecks() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        let template = api.runs[0].clone();
+        // Two older doubtful runs, the first of them broken, and a new run.
+        api.runs = [601, 602, 603]
+            .map(|id| Run {
+                id,
+                ..template.clone()
+            })
+            .to_vec();
+        for run in [601, 602] {
+            let mut j = unstarted_jobs().remove(0);
+            j.id = run;
+            store_as_v020(&store, &[j], run);
+        }
+        api.jobs = vec![];
+        api.fail_runs = vec![601];
+        let since: Date = "2026-12-01".parse().unwrap();
+        let s = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert!(s.failed.is_empty(), "{:?}", s.failed);
+        assert_eq!((s.runs_rechecked, s.rechecks_failed), (1, 1));
+        assert!(s.problem().unwrap().contains("1 older run"));
+        assert!(store.run_is_done("o/private", 603, 1).unwrap());
+        assert!(store.run_has_doubtful_jobs("o/private", 601).unwrap());
+        assert!(!store.run_has_doubtful_jobs("o/private", 602).unwrap());
+    }
+
+    #[test]
+    fn a_run_list_at_the_api_cap_is_a_problem() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        let template = api.runs[0].clone();
+        api.jobs = vec![];
+        let since: Date = "2026-12-01".parse().unwrap();
+        let mut run = |n: usize| {
+            api.runs = (0..n as i64)
+                .map(|id| Run {
+                    id,
+                    ..template.clone()
+                })
+                .collect();
+            collect(&api, &store, since, &Prices::default(), now()).unwrap()
+        };
+        let s = run(RUNS_CAP - 1);
+        assert_eq!((s.capped.len(), s.problem()), (0, None));
+        let s = run(RUNS_CAP);
+        assert_eq!(s.capped, vec!["o/private".to_string()]);
+        assert_eq!(
+            s.problem().unwrap(),
+            "GitHub lists at most 1000 runs per repo; older runs of o/private may be missing, \
+             so the estimate may be too low"
         );
     }
 

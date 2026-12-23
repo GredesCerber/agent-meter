@@ -74,7 +74,7 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 
 ## Known limits of the GitHub estimator (fix later)
 - Runs are listed by `created >= cycle start`: re-runs in this cycle of runs created earlier are missed; runs still in progress at cycle end are never refetched.
-- Filtered run listings are capped at 1000 results by GitHub; not handled yet (warn when reached).
+- Filtered run listings are capped at 1000 results by GitHub: there is a warning, but the older runs are not fetched (splitting the cycle into date ranges would do it).
 - Not verified on a real "re-run failed jobs" run that `filter=all` cannot double-count copied jobs.
 - Larger runners are priced as standard; archived repos are still scanned; ~2 s per API call (a full collect takes minutes) - investigate before scheduling.
 - A refused job is recognised by its missing runner; a job GitHub failed to place for another reason (an outage, a retired image) looks the same and is also called refused.

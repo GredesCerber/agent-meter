@@ -145,10 +145,13 @@ pub struct Refusals {
     pub ongoing: bool,
 }
 
-/// An older row whose cost may be wrong: billed, not successful, and nothing
-/// is known about its runner. (A successful job certainly started.)
-const DOUBTFUL: &str = "started IS NULL AND free = 0 AND billable_minutes > 0
-                        AND conclusion IS NOT 'success'";
+/// A row that v0.2.0 may have got wrong. Either nothing is known about its
+/// runner and it was billed or may be a refusal (a successful job certainly
+/// started), or v0.2.0 billed a job already known not to have started.
+const DOUBTFUL: &str = "free = 0 AND (
+    (started IS NULL AND (conclusion = 'failure'
+        OR (billable_minutes > 0 AND conclusion IS NOT 'success')))
+    OR (started = 0 AND billable_minutes > 0))";
 
 pub struct Store {
     conn: Connection,
@@ -790,6 +793,8 @@ mod tests {
             (3, 12, false, 0, 0.0, "skipped"),
             (4, 13, true, 1, 0.0, "failure"),
             (5, 14, false, 7, 0.042, "cancelled"),
+            // Refused within one second: free already, but still a refusal.
+            (6, 15, false, 0, 0.0, "failure"),
         ] {
             conn.execute(V020_INSERT_JOB, params![job, run, free, min, cost, end])
                 .unwrap();
@@ -804,16 +809,16 @@ mod tests {
         // Opening twice: the migration runs once and is a no-op afterwards.
         for _ in 0..2 {
             let s = Store::open(&path).unwrap();
-            assert_eq!(s.job_count().unwrap(), 5);
+            assert_eq!(s.job_count().unwrap(), 6);
             let costs = s.repo_costs(start, end).unwrap();
             assert!((costs[0].1 - 0.054).abs() < 1e-9, "{costs:?}");
             // Nothing is guessed: an old row is not called refused.
             assert_eq!(s.refusals(start, end).unwrap(), None);
             // Only billed, unsuccessful jobs on paid runners need another look.
-            let doubtful: Vec<i64> = (10..=14)
+            let doubtful: Vec<i64> = (10..=15)
                 .filter(|run| s.run_has_doubtful_jobs("o/a", *run).unwrap())
                 .collect();
-            assert_eq!(doubtful, vec![10, 14]);
+            assert_eq!(doubtful, vec![10, 14, 15]);
             assert!(!s.run_has_doubtful_jobs("o/b", 10).unwrap());
         }
         let s = Store::open(&path).unwrap();
@@ -840,6 +845,20 @@ mod tests {
         assert!(s.run_has_doubtful_jobs("o/a", 19).unwrap());
         drop(s);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_job_billed_again_by_v020_is_doubtful() {
+        let s = Store::open_in_memory().unwrap();
+        let mut j = job(1, 1, "o/a", "2026-12-18", 0.0);
+        (j.started, j.billable_minutes) = (false, 0);
+        s.upsert_job(&j).unwrap();
+        assert!(!s.run_has_doubtful_jobs("o/a", 1).unwrap());
+        // v0.2.0 updates the cost but does not know the `started` column.
+        s.conn
+            .execute("UPDATE jobs SET billable_minutes = 1, cost_usd = 0.006", [])
+            .unwrap();
+        assert!(s.run_has_doubtful_jobs("o/a", 1).unwrap());
     }
 
     #[test]

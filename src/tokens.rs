@@ -732,16 +732,16 @@ mod tests {
     fn cursors_of_deleted_files_are_pruned_and_nothing_is_counted_twice() {
         let dir = Dir::new("prune");
         let store = Store::open_in_memory().unwrap();
-        let line = |id: &str| {
-            let ts = "2026-12-20T10:00:00Z";
-            claude_line(id, "r", "claude-opus-5-5", ts, 10, 0, 0, 0)
-        };
-        let (kept, gone) = (dir.0.join("kept.jsonl"), dir.0.join("gone.jsonl"));
-        write(&kept, &[line("m1")]);
-        write(&gone, &[line("m2")]);
         // Real modification times are "now" on this machine, so look from there.
         let real_now = Timestamp::now();
         let later = |days: i64| real_now + SignedDuration::from_hours(24 * days);
+        let line_at = |id: &str, at: Timestamp| {
+            claude_line(id, "r", "claude-opus-5-5", &time::secs(at), 10, 0, 0, 0)
+        };
+        let line = |id: &str| line_at(id, real_now);
+        let (kept, gone) = (dir.0.join("kept.jsonl"), dir.0.join("gone.jsonl"));
+        write(&kept, &[line("m1")]);
+        write(&gone, &[line("m2")]);
         let run = |at| {
             scan(&store, CLAUDE, &dir.0, at, &TimeZone::UTC, &|l| {
                 parse_claude(l, &TimeZone::UTC)
@@ -770,6 +770,23 @@ mod tests {
         assert_eq!(left(), 2, "the existing file and the other source stay");
         // The existing old file is still not read again.
         assert_eq!(run(later(KEEP_DAYS + 1)).unwrap().files_read, 0);
+        // The deleted file comes back and goes on: only its new line counts.
+        let back = later(KEEP_DAYS + 1);
+        write(&gone, &[line("m2"), line_at("m3", back)]);
+        std::fs::File::options()
+            .write(true)
+            .open(&gone)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now()
+                    + std::time::Duration::from_secs(86_400 * (KEEP_DAYS as u64 + 1)),
+            )
+            .unwrap();
+        let s = run(back).unwrap();
+        assert_eq!((s.files_read, s.records), (1, 1));
+        let day = time::day_key(time::utc_date(back));
+        let totals = store.token_totals(CLAUDE, "0000-01-01", &day).unwrap();
+        assert_eq!((totals.len(), totals[0].1.input), (1, 10));
         assert!(store.token_model(&foreign).unwrap().is_some());
         store.delete_cursor(&foreign).unwrap();
         assert!(store.token_model(&foreign).unwrap().is_none());

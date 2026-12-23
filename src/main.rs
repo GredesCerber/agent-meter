@@ -286,7 +286,11 @@ fn collect_github(store: &Store) -> Collected {
             eprintln!("  {repo}: {err}");
         }
     }
-    Ok(summary.problem())
+    let problem = summary.problem();
+    if let Some(p) = &problem {
+        eprintln!("agent-meter: warning: github: {p}");
+    }
+    Ok(problem)
 }
 
 /// The official app-server first; the session logs only if it cannot be read.
@@ -420,18 +424,23 @@ fn collect_tokens(store: &Store, source: &str) -> Collected {
 /// failing does not drop the other. Both are reported; any failure is an error.
 fn collect_antigravity(store: &Store) -> Collected {
     let activity = collect_antigravity_activity(store);
-    let quota = collect_antigravity_quota(store);
-    let mut errors = Vec::new();
-    if let Err(e) = &activity {
-        errors.push(format!("activity: {e:#}"));
+    antigravity_outcome(activity, collect_antigravity_quota(store))
+}
+
+fn antigravity_outcome(activity: Collected, quota: Result<()>) -> Collected {
+    let failed = activity.is_err() || quota.is_err();
+    let mut problems = Vec::new();
+    match activity {
+        Ok(warning) => problems.extend(warning),
+        Err(e) => problems.push(format!("activity: {e:#}")),
     }
-    if let Err(e) = &quota {
-        errors.push(format!("quota: {e:#}"));
+    if let Err(e) = quota {
+        problems.push(format!("quota: {e:#}"));
     }
-    if !errors.is_empty() {
-        anyhow::bail!("{}", errors.join("; "));
+    if failed {
+        anyhow::bail!("{}", problems.join("; "));
     }
-    activity
+    Ok(problems.pop())
 }
 
 fn collect_antigravity_activity(store: &Store) -> Collected {
@@ -785,6 +794,24 @@ mod tests {
             codex_tokens: None,
             problems: vec![],
         }
+    }
+
+    #[test]
+    fn both_antigravity_problems_are_reported() {
+        let err = |m: &'static str| anyhow::anyhow!(m);
+        assert_eq!(antigravity_outcome(Ok(None), Ok(())).unwrap(), None);
+        let warn = || Ok(Some("activity unavailable: locked".to_string()));
+        assert_eq!(
+            antigravity_outcome(warn(), Ok(())).unwrap().unwrap(),
+            "activity unavailable: locked"
+        );
+        let both = antigravity_outcome(warn(), Err(err("timed out"))).unwrap_err();
+        assert_eq!(
+            both.to_string(),
+            "activity unavailable: locked; quota: timed out"
+        );
+        let e = antigravity_outcome(Err(err("no home")), Ok(())).unwrap_err();
+        assert_eq!(e.to_string(), "activity: no home");
     }
 
     #[test]
