@@ -1,13 +1,17 @@
 //! Pull Actions data from GitHub into the local store.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use jiff::Timestamp;
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 
 use crate::billing::{self, Prices};
 use crate::github::{GithubApi, Job};
 use crate::store::{JobRow, RunRow, Store};
 use crate::time;
+use crate::tokens;
 
 /// Legacy key from before per-source timestamps; still written and read for GitHub.
 pub const COLLECTED_AT_KEY: &str = "github_collected_at";
@@ -30,36 +34,135 @@ pub fn get_collected(store: &Store, source: &str) -> Result<Option<Timestamp>> {
     Ok(raw.and_then(|s| time::parse_stored(&s)))
 }
 
+/// What went wrong in the last collect of a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    #[serde(with = "time::stored")]
+    pub at: Timestamp,
+    pub message: String,
+}
+
+fn problem_key(source: &str) -> String {
+    format!("problem:{source}")
+}
+
+/// Remember the problem of the last collect of `source`, or that there was none.
+pub fn record_problem(
+    store: &Store,
+    source: &str,
+    at: Timestamp,
+    message: Option<&str>,
+) -> Result<()> {
+    let key = problem_key(source);
+    match message {
+        Some(m) => {
+            let problem = Problem {
+                at,
+                message: one_line(m, 200),
+            };
+            store.set_meta(&key, &serde_json::to_string(&problem)?)
+        }
+        None => store.delete_meta(&key).map(|_| ()),
+    }
+}
+
+/// The remembered problems of `sources`, in that order.
+pub fn problems(store: &Store, sources: &[&str]) -> Result<Vec<(String, Problem)>> {
+    let mut out = Vec::new();
+    for source in sources {
+        if let Some(p) = store
+            .get_meta(&problem_key(source))?
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
+            out.push((source.to_string(), p));
+        }
+    }
+    Ok(out)
+}
+
+/// Drop limit snapshots and file cursors that are no longer needed.
+///
+/// A cursor goes only when its file is gone and was last modified more than
+/// `tokens::KEEP_DAYS` ago. Should the file come back (a restored folder), it is
+/// older than what a first read accepts, so nothing is counted twice. Token
+/// cursors are keyed by a hash; the token scan prunes them itself.
+pub fn prune(store: &Store, now: Timestamp) -> Result<()> {
+    let cutoff = tokens::keep_since(now);
+    store.prune_snapshots(&time::millis(cutoff))?;
+    for key in store.cursors_before(cutoff.as_millisecond())? {
+        if !key.starts_with(tokens::CURSOR_PREFIX)
+            && matches!(Path::new(&key).try_exists(), Ok(false))
+        {
+            store.delete_cursor(&key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs fetched again per collect to correct jobs stored by v0.2.0 or older.
+/// A request takes about 2 s and the scheduled task may run for 15 minutes, so
+/// a long list is worked off over several collects.
+const MAX_RECHECKS: usize = 100;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub private_scanned: usize,
     pub public_repos: usize,
     pub runs_seen: usize,
     pub runs_skipped: usize,
+    /// Finished runs fetched again because their stored cost was doubtful.
+    pub runs_rechecked: usize,
     pub jobs_stored: usize,
     /// Private repos whose API calls failed: (repo, short error).
     pub failed: Vec<(String, String)>,
 }
 
-/// First line of an error chain, capped, for one-line reporting.
-fn short_error(e: &anyhow::Error) -> String {
-    let full = format!("{e:#}");
-    let line = full.lines().next().unwrap_or("").trim();
-    let mut out: String = line.chars().take(120).collect();
-    if line.chars().count() > 120 {
+impl Summary {
+    /// The part of the data that is missing although the collect succeeded.
+    pub fn problem(&self) -> Option<String> {
+        let (_, error) = self.failed.first()?;
+        Some(format!(
+            "{} of {} private repos failed and were skipped; first error: {error}",
+            self.failed.len(),
+            self.private_scanned
+        ))
+    }
+}
+
+/// The first line of `text`, at most `max` characters, without control
+/// characters (it may quote another program's output).
+fn one_line(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut out: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect();
+    if line.chars().count() > max {
         out.push('…');
     }
     out
 }
 
-/// Convert an API job into a stored row; `None` unless it is completed.
+/// First line of an error chain, capped, for one-line reporting.
+fn short_error(e: &anyhow::Error) -> String {
+    one_line(&format!("{e:#}"), 120)
+}
+
+/// Convert an API job into a stored row; `None` unless it is completed. A job
+/// that never got a runner costs nothing, whatever its timestamps say.
 pub fn job_row(repo: &str, run_name: Option<&str>, job: &Job, prices: &Prices) -> Option<JobRow> {
     if job.status != "completed" {
         return None;
     }
     let completed = job.completed_at?;
     let runner = billing::classify(&job.labels);
-    let minutes = billing::billable_minutes(job.started_at, job.completed_at);
+    let started = !job.never_started();
+    let minutes = if started {
+        billing::billable_minutes(job.started_at, job.completed_at)
+    } else {
+        0
+    };
     Some(JobRow {
         job_id: job.id,
         run_attempt: job.run_attempt,
@@ -76,6 +179,7 @@ pub fn job_row(repo: &str, run_name: Option<&str>, job: &Job, prices: &Prices) -
         billable_minutes: i64::from(minutes),
         cost_usd: billing::cost(minutes, runner, prices),
         conclusion: job.conclusion.clone(),
+        started,
     })
 }
 
@@ -129,8 +233,13 @@ fn collect_repo(
     for run in api.runs(repo, since)? {
         summary.runs_seen += 1;
         if store.run_is_done(repo, run.id, run.run_attempt)? {
-            summary.runs_skipped += 1;
-            continue;
+            if summary.runs_rechecked >= MAX_RECHECKS
+                || !store.run_has_doubtful_jobs(repo, run.id)?
+            {
+                summary.runs_skipped += 1;
+                continue;
+            }
+            summary.runs_rechecked += 1;
         }
         for job in api.jobs(repo, run.id)? {
             if let Some(row) = job_row(repo, run.name.as_deref(), &job, prices) {
@@ -138,6 +247,7 @@ fn collect_repo(
                 summary.jobs_stored += 1;
             }
         }
+        store.settle_doubtful_jobs(repo, run.id)?;
         store.upsert_run(&RunRow {
             repo: repo.to_string(),
             run_id: run.id,
@@ -154,6 +264,7 @@ fn collect_repo(
 mod tests {
     use super::*;
     use crate::github::{JobsPage, Repo, Run};
+    use crate::store::FileCursor;
     use std::cell::Cell;
 
     struct Fake {
@@ -233,6 +344,122 @@ mod tests {
         assert!((rows[1].cost_usd - 0.02).abs() < 1e-12);
         // skipped -> 0
         assert_eq!(rows[2].billable_minutes, 0);
+    }
+
+    fn unstarted_jobs() -> Vec<Job> {
+        let page: JobsPage =
+            serde_json::from_str(include_str!("../tests/fixtures/github_jobs_unstarted.json"))
+                .unwrap();
+        page.jobs
+    }
+
+    #[test]
+    fn jobs_that_never_started_cost_nothing() {
+        let rows: Vec<_> = unstarted_jobs()
+            .iter()
+            .filter_map(|j| job_row("o/r", None, j, &Prices::default()))
+            .map(|r| (r.started, r.billable_minutes, r.cost_usd))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (false, 0, 0.0),
+                (false, 0, 0.0),
+                (false, 0, 0.0),
+                (true, 1, 0.006),
+                (true, 2, 0.012),
+            ]
+        );
+    }
+
+    /// What v0.2.0 stored: every job billed, nothing known about its runner.
+    fn store_as_v020(store: &Store, jobs: &[Job], run_id: i64) {
+        for j in jobs {
+            let mut row = job_row("o/private", None, j, &Prices::default()).unwrap();
+            row.run_id = run_id;
+            row.billable_minutes =
+                i64::from(billing::billable_minutes(j.started_at, j.completed_at));
+            row.cost_usd = row.billable_minutes as f64 * 0.006;
+            store.upsert_job(&row).unwrap();
+        }
+        store.forget_started().unwrap();
+        store
+            .upsert_run(&RunRow {
+                repo: "o/private".into(),
+                run_id,
+                run_attempt: 1,
+                status: "completed".into(),
+                workflow: None,
+                created_at: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn stored_doubtful_jobs_are_checked_again_once_and_corrected() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        api.runs[0].id = 601;
+        api.jobs = unstarted_jobs();
+        store_as_v020(&store, &api.jobs, 601);
+        let since: Date = "2026-12-01".parse().unwrap();
+        let end: Date = "2027-01-01".parse().unwrap();
+        let total =
+            |s: &Store| -> f64 { s.daily_costs(since, end).unwrap().iter().map(|d| d.1).sum() };
+        assert!((total(&store) - 12.0 * 0.006).abs() < 1e-9);
+
+        let s1 = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!((s1.runs_rechecked, s1.runs_skipped), (1, 0));
+        assert!((total(&store) - 3.0 * 0.006).abs() < 1e-9);
+        assert_eq!(store.refusals(since, end).unwrap().unwrap().count, 2);
+
+        let s2 = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!((s2.runs_rechecked, s2.runs_skipped), (0, 1));
+        assert_eq!(api.job_calls.get(), 1);
+    }
+
+    #[test]
+    fn a_doubtful_job_github_no_longer_returns_is_not_asked_for_forever() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        api.runs[0].id = 601;
+        store_as_v020(&store, &unstarted_jobs(), 601);
+        api.jobs = vec![];
+        let since: Date = "2026-12-01".parse().unwrap();
+        collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!(api.job_calls.get(), 1);
+        // Without proof the old figure stays.
+        assert!(
+            !store
+                .daily_costs(since, "2027-01-01".parse().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rechecks_are_spread_over_several_collects() {
+        let store = Store::open_in_memory().unwrap();
+        let mut api = fake("completed");
+        let template = api.runs[0].clone();
+        let n = MAX_RECHECKS + 5;
+        api.runs.clear();
+        for i in 0..n as i64 {
+            api.runs.push(Run {
+                id: 700 + i,
+                ..template.clone()
+            });
+            let mut j = unstarted_jobs().remove(0);
+            j.id = 9000 + i;
+            store_as_v020(&store, &[j], 700 + i);
+        }
+        api.jobs = vec![];
+        let since: Date = "2026-12-01".parse().unwrap();
+        let s1 = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!((s1.runs_rechecked, s1.runs_skipped), (MAX_RECHECKS, 5));
+        let s2 = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+        assert_eq!((s2.runs_rechecked, s2.runs_skipped), (5, MAX_RECHECKS));
     }
 
     #[test]
@@ -315,6 +542,81 @@ mod tests {
         let err = collect(&api, &store, since, &Prices::default(), now()).unwrap_err();
         assert!(format!("{err:#}").contains("all 2 private repos failed"));
         assert!(store.get_meta(COLLECTED_AT_KEY).unwrap().is_none());
+    }
+
+    #[test]
+    fn pruning_drops_only_old_cursors_of_missing_files() {
+        let store = Store::open_in_memory().unwrap();
+        let present =
+            std::env::temp_dir().join(format!("agent-meter-prune-{}.jsonl", std::process::id()));
+        std::fs::write(&present, "x").unwrap();
+        let present = present.to_string_lossy().into_owned();
+        let gone = |n: &str| format!("{present}.{n}");
+        let day = 86_400_000;
+        let set = |key: &str, age_days: i64| {
+            let mtime = now().as_millisecond() - age_days * day;
+            store
+                .set_cursor(
+                    key,
+                    &FileCursor {
+                        size: 1,
+                        offset: 1,
+                        mtime,
+                    },
+                )
+                .unwrap();
+        };
+        set(&present, 400);
+        set(&gone("old"), 41);
+        set(&gone("recent"), 39);
+        set("tok:claude:00", 400); // hashed: only the token scan can judge it
+        prune(&store, now()).unwrap();
+        let kept = |key: &str| store.get_cursor(key).unwrap().is_some();
+        assert!(kept(&present), "a file that exists keeps its cursor");
+        assert!(!kept(&gone("old")));
+        assert!(kept(&gone("recent")));
+        assert!(kept("tok:claude:00"));
+        std::fs::remove_file(&present).unwrap();
+    }
+
+    #[test]
+    fn problems_are_kept_per_source_until_the_next_good_collect() {
+        let store = Store::open_in_memory().unwrap();
+        let names = ["github", "codex"];
+        assert!(problems(&store, &names).unwrap().is_empty());
+        record_problem(&store, "github", now(), Some("HTTP 502\nsecond line")).unwrap();
+        record_problem(&store, "codex", now(), Some("bad \u{1b}[31mred")).unwrap();
+        let got = problems(&store, &names).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "github");
+        assert_eq!(
+            got[0].1,
+            Problem {
+                at: now(),
+                message: "HTTP 502".into()
+            }
+        );
+        assert!(!got[1].1.message.contains('\u{1b}'), "no terminal escapes");
+        record_problem(&store, "github", now(), None).unwrap();
+        let got = problems(&store, &names).unwrap();
+        assert_eq!((got.len(), got[0].0.as_str()), (1, "codex"));
+        // A value this build cannot read is ignored, not an error.
+        store.set_meta("problem:codex", "garbage").unwrap();
+        assert!(problems(&store, &names).unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_github_failures_are_a_problem_too() {
+        let mut s = Summary {
+            private_scanned: 3,
+            ..Default::default()
+        };
+        assert_eq!(s.problem(), None);
+        s.failed = vec![("o/bad".into(), "HTTP 502".into())];
+        assert_eq!(
+            s.problem().as_deref(),
+            Some("1 of 3 private repos failed and were skipped; first error: HTTP 502")
+        );
     }
 
     #[test]

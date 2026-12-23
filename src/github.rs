@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::secret::Secret;
 use crate::time;
@@ -48,6 +48,24 @@ pub struct Job {
     pub completed_at: Option<Timestamp>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// 0 or null when no runner picked the job up.
+    pub runner_id: Option<i64>,
+    /// Empty or null when no runner picked the job up.
+    pub runner_name: Option<String>,
+    /// Only their number matters.
+    pub steps: Option<Vec<IgnoredAny>>,
+}
+
+impl Job {
+    /// No runner ever picked the job up: GitHub refused to start it (for
+    /// example because the included minutes are used up), or it was skipped or
+    /// cancelled in the queue. Such a job still has a start and an end time.
+    /// Any trace of a runner or a step means that it ran.
+    pub fn never_started(&self) -> bool {
+        self.runner_id.unwrap_or(0) == 0
+            && self.runner_name.as_deref().unwrap_or("").is_empty()
+            && self.steps.as_ref().is_none_or(Vec::is_empty)
+    }
 }
 
 fn one() -> i64 {
@@ -286,6 +304,21 @@ mod tests {
         let j: Job = serde_json::from_str(r#"{"id":1,"run_id":2,"status":"queued"}"#).unwrap();
         assert_eq!(j.run_attempt, 1);
         assert!(j.labels.is_empty() && j.started_at.is_none());
+    }
+
+    #[test]
+    fn a_job_without_runner_and_steps_never_started() {
+        let page: JobsPage =
+            serde_json::from_str(include_str!("../tests/fixtures/github_jobs_unstarted.json"))
+                .unwrap();
+        let got: Vec<bool> = page.jobs.iter().map(Job::never_started).collect();
+        // Any trace of a runner or a step means the job did run.
+        assert_eq!(got, vec![true, true, true, false, false]);
+        let named: Job = serde_json::from_str(
+            r#"{"id":1,"run_id":2,"status":"completed","runner_id":0,"runner_name":"r","steps":[]}"#,
+        )
+        .unwrap();
+        assert!(!named.never_started());
     }
 
     #[test]

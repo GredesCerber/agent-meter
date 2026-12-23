@@ -5,6 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
 use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
+use crate::store::Refusals;
 use crate::time;
 
 const TOP_REPOS: usize = 10;
@@ -19,6 +20,7 @@ pub struct StatusInput<'a> {
     pub public_repos: i64,
     pub private_repos: i64,
     pub collected_at: Option<Timestamp>,
+    pub refusals: Option<Refusals>,
 }
 
 /// Forecast and alert level for the current cycle.
@@ -126,6 +128,10 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
         out.push_str("STALE: data is over a day old; run `agent-meter collect`.\n");
     }
 
+    if let Some(r) = &input.refusals {
+        out.push_str(&refusals_text(r));
+    }
+
     let code = exit_code(&f);
     if code == 3 {
         out.push_str("CRITICAL: the included budget is used up.\n");
@@ -135,6 +141,24 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
         ));
     }
     (out, code)
+}
+
+fn refusals_text(r: &Refusals) -> String {
+    if r.ongoing {
+        format!(
+            "BLOCKED: GitHub is refusing to start jobs ({} this cycle, last {} UTC, not billed). \
+             Usually the included minutes or a spending budget are used up; check the billing page.\n",
+            r.count,
+            time::utc_date_time(r.last)
+        )
+    } else {
+        let jobs = if r.count == 1 {
+            "1 job was".to_string()
+        } else {
+            format!("{} jobs were", r.count)
+        };
+        format!("{jobs} refused by GitHub this cycle (not billed); later jobs started normally.\n")
+    }
 }
 
 fn reach_text(r: Reach) -> String {
@@ -198,7 +222,37 @@ mod tests {
             public_repos: 4,
             private_repos: 3,
             collected_at: collected.map(|c| c.parse().unwrap()),
+            refusals: None,
         }
+    }
+
+    #[test]
+    fn says_when_github_refuses_to_start_jobs() {
+        let mut i = input(&[], &[], Some("2026-12-19T12:00:00Z"));
+        assert!(!render(&i).0.contains("refus"));
+        let refusals = |count, ongoing| {
+            Some(Refusals {
+                count,
+                last: "2026-12-19T11:30:00Z".parse().unwrap(),
+                ongoing,
+            })
+        };
+        i.refusals = refusals(12, true);
+        let (text, code) = render(&i);
+        assert!(
+            text.contains(
+                "BLOCKED: GitHub is refusing to start jobs (12 this cycle, last 2026-12-19 11:30:00 UTC, not billed)."
+            ),
+            "{text}"
+        );
+        assert_eq!(code, 0, "the exit code follows the budget only");
+        i.refusals = refusals(1, false);
+        let (text, _) = render(&i);
+        assert!(!text.contains("BLOCKED"), "{text}");
+        assert!(
+            text.contains("1 job was refused by GitHub this cycle (not billed); later jobs started normally.\n"),
+            "{text}"
+        );
     }
 
     #[test]

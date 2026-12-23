@@ -3,11 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::time;
 
+/// Only raised for changes an older build could not live with: an older build
+/// refuses to open a newer version. New nullable columns are added in
+/// `add_missing_columns` instead.
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
@@ -41,6 +45,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     billable_minutes INTEGER NOT NULL,
     cost_usd         REAL NOT NULL,
     conclusion       TEXT,
+    started          INTEGER,
     PRIMARY KEY (job_id, run_attempt)
 );
 CREATE INDEX IF NOT EXISTS jobs_completed ON jobs (completed_at);
@@ -126,7 +131,24 @@ pub struct JobRow {
     pub billable_minutes: i64,
     pub cost_usd: f64,
     pub conclusion: Option<String>,
+    /// A runner picked the job up. In the table NULL means "not known": the row
+    /// was written by v0.2.0 or older, which billed every job.
+    pub started: bool,
 }
+
+/// Jobs GitHub failed without ever giving them one of its own runners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusals {
+    pub count: i64,
+    pub last: Timestamp,
+    /// No job has started on a GitHub-hosted runner since the last refusal.
+    pub ongoing: bool,
+}
+
+/// An older row whose cost may be wrong: billed, not successful, and nothing
+/// is known about its runner. (A successful job certainly started.)
+const DOUBTFUL: &str = "started IS NULL AND free = 0 AND billable_minutes > 0
+                        AND conclusion IS NOT 'success'";
 
 pub struct Store {
     conn: Connection,
@@ -166,6 +188,7 @@ impl Store {
             }
             Some(_) => {}
         }
+        add_missing_columns(&conn)?;
         Ok(Self { conn })
     }
 
@@ -235,13 +258,14 @@ impl Store {
     pub fn upsert_job(&self, j: &JobRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO jobs (job_id, run_attempt, repo, run_id, workflow, os, free, started_at,
-                               completed_at, billable_minutes, cost_usd, conclusion)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                               completed_at, billable_minutes, cost_usd, conclusion, started)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(job_id, run_attempt) DO UPDATE SET
                repo = excluded.repo, run_id = excluded.run_id, workflow = excluded.workflow,
                os = excluded.os, free = excluded.free, started_at = excluded.started_at,
                completed_at = excluded.completed_at, billable_minutes = excluded.billable_minutes,
-               cost_usd = excluded.cost_usd, conclusion = excluded.conclusion",
+               cost_usd = excluded.cost_usd, conclusion = excluded.conclusion,
+               started = excluded.started",
             params![
                 j.job_id,
                 j.run_attempt,
@@ -254,9 +278,63 @@ impl Store {
                 j.completed_at,
                 j.billable_minutes,
                 j.cost_usd,
-                j.conclusion
+                j.conclusion,
+                j.started
             ],
         )?;
+        Ok(())
+    }
+
+    /// True when a run has older rows that may be billed by mistake.
+    pub fn run_has_doubtful_jobs(&self, repo: &str, run_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo = ?1 AND run_id = ?2 AND {DOUBTFUL})"
+            ))?
+            .query_row(params![repo, run_id], |r| r.get(0))?)
+    }
+
+    /// Accept the stored cost of the doubtful jobs GitHub no longer reports, so
+    /// that the run is not fetched again and again.
+    pub fn settle_doubtful_jobs(&self, repo: &str, run_id: i64) -> Result<()> {
+        self.conn.execute(
+            &format!("UPDATE jobs SET started = 1 WHERE repo = ?1 AND run_id = ?2 AND {DOUBTFUL}"),
+            params![repo, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Jobs GitHub refused to start in `[start, end)`; `None` when there were none.
+    pub fn refusals(&self, start: Date, end: Date) -> Result<Option<Refusals>> {
+        let (count, last): (i64, Option<String>) = self.conn.query_row(
+            "SELECT COUNT(*), MAX(completed_at) FROM jobs
+             WHERE started = 0 AND free = 0 AND conclusion = 'failure'
+               AND substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2",
+            params![time::day_key(start), time::day_key(end)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Some(last) = last else {
+            return Ok(None);
+        };
+        let ongoing: bool = self.conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM jobs
+                 WHERE free = 0 AND started_at > ?1
+                   AND (started = 1 OR (started IS NULL AND conclusion = 'success')))",
+            [&last],
+            |r| r.get(0),
+        )?;
+        Ok(Some(Refusals {
+            count,
+            last: time::parse_stored(&last).context("bad time in jobs table")?,
+            ongoing,
+        }))
+    }
+
+    /// Make every job row look like one written by v0.2.0.
+    #[cfg(test)]
+    pub fn forget_started(&self) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET started = NULL", [])?;
         Ok(())
     }
 
@@ -359,6 +437,52 @@ impl Store {
             params![source, s.window, s.observed_at, s.used_pct, s.resets_at],
         )?;
         Ok(n > 0)
+    }
+
+    /// Correct the reset time of a stored snapshot.
+    pub fn set_snapshot_reset(
+        &self,
+        source: &str,
+        window: &str,
+        observed_at: &str,
+        resets_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE limit_snapshots SET resets_at = ?4
+             WHERE source = ?1 AND window = ?2 AND observed_at = ?3",
+            params![source, window, observed_at, resets_at],
+        )?;
+        Ok(())
+    }
+
+    /// Drop snapshots observed before `cutoff`, except the newest one of every
+    /// window (it is the current value, however old). Returns rows removed.
+    pub fn prune_snapshots(&self, cutoff: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM limit_snapshots AS old WHERE observed_at < ?1 AND EXISTS (
+                 SELECT 1 FROM limit_snapshots newer
+                 WHERE newer.source = old.source AND newer.window = old.window
+                   AND newer.observed_at > old.observed_at)",
+            [cutoff],
+        )?)
+    }
+
+    /// Keys of the cursors of files last modified before `mtime` (ms).
+    pub fn cursors_before(&self, mtime: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM file_cursors WHERE mtime < ?1")?;
+        let rows = stmt.query_map([mtime], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget a file: its cursor and the model remembered for it.
+    pub fn delete_cursor(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM file_cursors WHERE path = ?1", [key])?;
+        self.conn
+            .execute("DELETE FROM token_files WHERE key = ?1", [key])?;
+        Ok(())
     }
 
     /// The newest snapshot of every window of a source.
@@ -563,6 +687,34 @@ impl Store {
     }
 }
 
+/// Columns added after v0.2.0. They are nullable and older builds name the
+/// columns they write, so a migrated database still works with v0.2.0.
+fn add_missing_columns(conn: &Connection) -> Result<()> {
+    let has_started = || -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'started')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    if has_started()? {
+        return Ok(());
+    }
+    // Look again under the write lock: another process may have just done it.
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .context("locking the database to upgrade it")?;
+    let done = has_started().and_then(|there| {
+        if !there {
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN started INTEGER")?;
+        }
+        Ok(conn.execute_batch("COMMIT")?)
+    });
+    if done.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    done.context("upgrading the database")
+}
+
 fn snapshot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
     Ok(Snapshot {
         window: r.get(0)?,
@@ -602,7 +754,145 @@ mod tests {
             billable_minutes: 5,
             cost_usd: cost,
             conclusion: Some("success".into()),
+            started: true,
         }
+    }
+
+    /// The `jobs` and `runs` tables exactly as v0.2.0 created them.
+    const V020_TABLES: &str = "
+        CREATE TABLE schema_version (version INTEGER NOT NULL);
+        INSERT INTO schema_version (version) VALUES (1);
+        CREATE TABLE runs (
+            repo TEXT NOT NULL, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
+            status TEXT NOT NULL, workflow TEXT, created_at TEXT, PRIMARY KEY (repo, run_id));
+        CREATE TABLE jobs (
+            job_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL, repo TEXT NOT NULL,
+            run_id INTEGER NOT NULL, workflow TEXT, os TEXT NOT NULL, free INTEGER NOT NULL,
+            started_at TEXT, completed_at TEXT NOT NULL, billable_minutes INTEGER NOT NULL,
+            cost_usd REAL NOT NULL, conclusion TEXT, PRIMARY KEY (job_id, run_attempt));";
+    /// The statement v0.2.0 stores a job with.
+    const V020_INSERT_JOB: &str = "
+        INSERT INTO jobs (job_id, run_attempt, repo, run_id, workflow, os, free, started_at,
+                          completed_at, billable_minutes, cost_usd, conclusion)
+        VALUES (?1, 1, 'o/a', ?2, 'CI', 'linux', ?3, '2026-12-18T10:00:00Z',
+                '2026-12-18T10:00:03Z', ?4, ?5, ?6)";
+
+    fn old_db(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("agent-meter-old-{}-{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V020_TABLES).unwrap();
+        // (job, run, free, minutes, cost, conclusion)
+        for (job, run, free, min, cost, end) in [
+            (1, 10, false, 1, 0.006, "failure"),
+            (2, 11, false, 1, 0.006, "success"),
+            (3, 12, false, 0, 0.0, "skipped"),
+            (4, 13, true, 1, 0.0, "failure"),
+            (5, 14, false, 7, 0.042, "cancelled"),
+        ] {
+            conn.execute(V020_INSERT_JOB, params![job, run, free, min, cost, end])
+                .unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn a_v020_database_opens_keeps_its_rows_and_marks_doubtful_jobs() {
+        let path = old_db("migrate");
+        let (start, end) = (d("2026-12-01"), d("2027-01-01"));
+        // Opening twice: the migration runs once and is a no-op afterwards.
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.job_count().unwrap(), 5);
+            let costs = s.repo_costs(start, end).unwrap();
+            assert!((costs[0].1 - 0.054).abs() < 1e-9, "{costs:?}");
+            // Nothing is guessed: an old row is not called refused.
+            assert_eq!(s.refusals(start, end).unwrap(), None);
+            // Only billed, unsuccessful jobs on paid runners need another look.
+            let doubtful: Vec<i64> = (10..=14)
+                .filter(|run| s.run_has_doubtful_jobs("o/a", *run).unwrap())
+                .collect();
+            assert_eq!(doubtful, vec![10, 14]);
+            assert!(!s.run_has_doubtful_jobs("o/b", 10).unwrap());
+        }
+        let s = Store::open(&path).unwrap();
+        s.settle_doubtful_jobs("o/a", 10).unwrap();
+        assert!(!s.run_has_doubtful_jobs("o/a", 10).unwrap());
+        assert!(s.run_has_doubtful_jobs("o/a", 14).unwrap());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v020_can_still_write_to_a_migrated_database() {
+        let path = old_db("back");
+        drop(Store::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(V020_INSERT_JOB, params![9, 19, false, 1, 0.006, "failure"])
+            .unwrap();
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "v0.2.0 refuses to open a newer version");
+        drop(conn);
+        let s = Store::open(&path).unwrap();
+        assert!(s.run_has_doubtful_jobs("o/a", 19).unwrap());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refusals_are_current_until_a_later_job_starts() {
+        let s = Store::open_in_memory().unwrap();
+        let (start, end) = (d("2026-12-01"), d("2027-01-01"));
+        let refused = |id, at: &str| JobRow {
+            started: false,
+            started_at: Some(at.into()),
+            completed_at: at.into(),
+            billable_minutes: 0,
+            cost_usd: 0.0,
+            conclusion: Some("failure".into()),
+            ..job(id, 1, "o/a", "2026-12-18", 0.0)
+        };
+        s.upsert_job(&job(1, 1, "o/a", "2026-12-17", 0.03)).unwrap();
+        assert_eq!(s.refusals(start, end).unwrap(), None);
+        // Skipped and queue-cancelled jobs, and self-hosted runners, are not refusals.
+        for (id, conclusion, free) in [
+            (2, "skipped", false),
+            (3, "cancelled", false),
+            (4, "failure", true),
+        ] {
+            s.upsert_job(&JobRow {
+                conclusion: Some(conclusion.into()),
+                free,
+                ..refused(id, "2026-12-18T09:00:00Z")
+            })
+            .unwrap();
+        }
+        assert_eq!(s.refusals(start, end).unwrap(), None);
+
+        s.upsert_job(&refused(5, "2026-12-18T10:00:00Z")).unwrap();
+        s.upsert_job(&refused(6, "2026-12-18T11:00:00Z")).unwrap();
+        let want = |ongoing| {
+            Some(Refusals {
+                count: 2,
+                last: "2026-12-18T11:00:00Z".parse().unwrap(),
+                ongoing,
+            })
+        };
+        assert_eq!(s.refusals(start, end).unwrap(), want(true));
+        // A self-hosted job says nothing about GitHub's own runners.
+        s.upsert_job(&JobRow {
+            free: true,
+            ..job(7, 1, "o/a", "2026-12-19", 0.0)
+        })
+        .unwrap();
+        assert_eq!(s.refusals(start, end).unwrap(), want(true));
+        s.upsert_job(&job(8, 1, "o/b", "2026-12-19", 0.03)).unwrap();
+        assert_eq!(s.refusals(start, end).unwrap(), want(false));
+        // The next cycle starts clean.
+        assert_eq!(s.refusals(end, d("2027-02-01")).unwrap(), None);
     }
 
     fn d(s: &str) -> Date {
@@ -720,6 +1010,32 @@ mod tests {
         assert_eq!(latest.len(), 2);
         assert_eq!((latest[0].window.as_str(), latest[0].used_pct), ("5h", 5.0));
         assert_eq!(s.snapshot_count("codex").unwrap(), 3);
+    }
+
+    #[test]
+    fn pruning_snapshots_keeps_the_newest_of_every_window() {
+        let s = Store::open_in_memory().unwrap();
+        for (source, window, at) in [
+            ("codex", "5h", "2026-10-01T10:00:00.000Z"),
+            ("codex", "5h", "2026-12-18T10:00:00.000Z"),
+            ("codex", "weekly", "2026-09-01T10:00:00.000Z"),
+            ("codex", "weekly", "2026-10-01T10:00:00.000Z"),
+            ("claude", "5h", "2026-10-02T10:00:00.000Z"),
+        ] {
+            s.insert_snapshot(source, &snap(window, at, 5.0)).unwrap();
+        }
+        let before = (
+            s.latest_snapshots("codex").unwrap(),
+            s.latest_snapshots("claude").unwrap(),
+        );
+        assert_eq!(s.prune_snapshots("2026-11-10T00:00:00.000Z").unwrap(), 2);
+        let after = (
+            s.latest_snapshots("codex").unwrap(),
+            s.latest_snapshots("claude").unwrap(),
+        );
+        assert_eq!(before, after, "what status shows does not change");
+        assert_eq!(s.snapshot_count("codex").unwrap(), 2);
+        assert_eq!(s.prune_snapshots("2026-11-10T00:00:00.000Z").unwrap(), 0);
     }
 
     #[test]

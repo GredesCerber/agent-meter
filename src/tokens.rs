@@ -10,13 +10,13 @@
 //! For Codex the headline is the uncached input plus the output (reasoning
 //! tokens are part of the output).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use crate::jsonl;
@@ -27,8 +27,16 @@ pub const CLAUDE: &str = "claude";
 pub const CODEX: &str = "codex";
 /// Days of history kept in the database.
 pub const KEEP_DAYS: i64 = 40;
+/// The keys of this module's file cursors start with this.
+pub const CURSOR_PREFIX: &str = "tok:";
 /// Files never read before are skipped when untouched for this many days.
 const FIRST_RUN_DAYS: i64 = 8;
+
+/// Older data than this is dropped from the database.
+pub fn keep_since(now: Timestamp) -> Timestamp {
+    now.saturating_sub(SignedDuration::from_hours(24 * KEEP_DAYS))
+        .unwrap_or(Timestamp::MIN)
+}
 
 /// Token counts of one (day, model) bucket.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -325,9 +333,12 @@ fn scan(
     let today = time::local_date(now, tz);
     let oldest = time::shift_days(today, -KEEP_DAYS);
     let newest = time::shift_days(today, 1);
+    let prefix = format!("{CURSOR_PREFIX}{source}:");
+    let mut present = HashSet::new();
     for file in &files {
         // Hashed, so that no path of a transcript is stored.
-        let key = format!("tok:{source}:{:016x}", fnv(&file.path.to_string_lossy()));
+        let key = format!("{prefix}{:016x}", fnv(&file.path.to_string_lossy()));
+        present.insert(key.clone());
         let Some(start) = jsonl::plan_read(
             store.get_cursor(&key)?,
             file.size,
@@ -406,6 +417,12 @@ fn scan(
         }
     }
     store.prune_tokens(&time::day_key(oldest))?;
+    // Cursors of deleted files; see `collect::prune` for why the age matters.
+    for key in store.cursors_before(keep_since(now).as_millisecond())? {
+        if key.starts_with(&prefix) && !present.contains(&key) {
+            store.delete_cursor(&key)?;
+        }
+    }
     Ok(summary)
 }
 
@@ -709,6 +726,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(t.today, 170);
+    }
+
+    #[test]
+    fn cursors_of_deleted_files_are_pruned_and_nothing_is_counted_twice() {
+        let dir = Dir::new("prune");
+        let store = Store::open_in_memory().unwrap();
+        let line = |id: &str| {
+            let ts = "2026-12-20T10:00:00Z";
+            claude_line(id, "r", "claude-opus-5-5", ts, 10, 0, 0, 0)
+        };
+        let (kept, gone) = (dir.0.join("kept.jsonl"), dir.0.join("gone.jsonl"));
+        write(&kept, &[line("m1")]);
+        write(&gone, &[line("m2")]);
+        // Real modification times are "now" on this machine, so look from there.
+        let real_now = Timestamp::now();
+        let later = |days: i64| real_now + SignedDuration::from_hours(24 * days);
+        let run = |at| {
+            scan(&store, CLAUDE, &dir.0, at, &TimeZone::UTC, &|l| {
+                parse_claude(l, &TimeZone::UTC)
+            })
+        };
+        run(real_now).unwrap();
+        let foreign = format!("{CURSOR_PREFIX}{CODEX}:00");
+        store
+            .set_cursor(
+                &foreign,
+                &FileCursor {
+                    size: 1,
+                    offset: 1,
+                    mtime: 0,
+                },
+            )
+            .unwrap();
+        store.set_token_model(&foreign, "m").unwrap();
+        let left = || store.cursors_before(i64::MAX).unwrap().len();
+        assert_eq!(left(), 3);
+        std::fs::remove_file(&gone).unwrap();
+        // Recently deleted: the cursor stays, the file may come back.
+        run(later(KEEP_DAYS - 1)).unwrap();
+        assert_eq!(left(), 3);
+        run(later(KEEP_DAYS + 1)).unwrap();
+        assert_eq!(left(), 2, "the existing file and the other source stay");
+        // The existing old file is still not read again.
+        assert_eq!(run(later(KEEP_DAYS + 1)).unwrap().files_read, 0);
+        assert!(store.token_model(&foreign).unwrap().is_some());
+        store.delete_cursor(&foreign).unwrap();
+        assert!(store.token_model(&foreign).unwrap().is_none());
     }
 
     #[test]

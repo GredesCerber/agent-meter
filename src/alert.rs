@@ -23,11 +23,42 @@ pub const ANTIGRAVITY_TITLE: &str = "agent-meter: Antigravity";
 /// How long an unchanged Warning/Critical level stays quiet.
 const REMINDER_AFTER: SignedDuration = SignedDuration::from_hours(24);
 
+/// Two reset times this close to each other mean the same window: sources
+/// report them with a jitter of seconds or rounded differently.
+const JITTER: SignedDuration = SignedDuration::from_hours(1);
+
+/// Identifies the limit cycle an alert belongs to. Alerts repeat in a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cycle {
+    pub day: Date,
+    /// The exact time behind `day` (epoch seconds), when the source reports one.
+    pub at: Option<i64>,
+}
+
+impl Cycle {
+    /// A cycle told apart by a time a source reported.
+    pub fn starting(at: Timestamp) -> Self {
+        Self {
+            day: time::utc_date(at),
+            at: Some(time::epoch_secs(at)),
+        }
+    }
+}
+
+impl From<Date> for Cycle {
+    fn from(day: Date) -> Self {
+        Self { day, at: None }
+    }
+}
+
 /// What was last announced (persisted as JSON in the meta table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertState {
     #[serde(with = "time::stored_day")]
     pub cycle_start: Date,
+    /// `Cycle::at`; missing in a state saved by v0.2.0 or older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_at: Option<i64>,
     pub level: Level,
     #[serde(with = "time::stored")]
     pub notified_at: Timestamp,
@@ -39,11 +70,22 @@ pub struct Alert {
     pub level: Level,
 }
 
+impl AlertState {
+    fn within_jitter(&self, cycle: Cycle) -> bool {
+        matches!((self.cycle_at, cycle.at),
+            (Some(a), Some(b)) if a.abs_diff(b) <= JITTER.as_secs().unsigned_abs())
+    }
+
+    fn same_cycle(&self, cycle: Cycle) -> bool {
+        self.cycle_start == cycle.day || self.within_jitter(cycle)
+    }
+}
+
 /// Should the user be told about `level` right now?
 pub fn decide(
     prev: Option<&AlertState>,
     level: Level,
-    cycle_start: Date,
+    cycle: impl Into<Cycle>,
     now: Timestamp,
 ) -> Option<Alert> {
     if level == Level::Ok {
@@ -51,7 +93,8 @@ pub fn decide(
     }
     let alert = Some(Alert { level });
     // A new cycle starts from a clean slate.
-    let Some(prev) = prev.filter(|p| p.cycle_start == cycle_start) else {
+    let cycle = cycle.into();
+    let Some(prev) = prev.filter(|p| p.same_cycle(cycle)) else {
         return alert;
     };
     if level > prev.level
@@ -69,13 +112,24 @@ pub fn decide(
 pub fn next_state(
     prev: Option<&AlertState>,
     level: Level,
-    cycle_start: Date,
+    cycle: impl Into<Cycle>,
     now: Timestamp,
     notified: bool,
 ) -> AlertState {
-    let kept = prev.filter(|p| p.cycle_start == cycle_start);
+    let cycle = cycle.into();
+    let kept = prev.filter(|p| p.same_cycle(cycle));
+    // Within the jitter the first time stays the reference, so that small steps
+    // cannot add up to a move into the next cycle unnoticed.
+    let cycle = match kept {
+        Some(p) if p.within_jitter(cycle) => Cycle {
+            day: p.cycle_start,
+            at: p.cycle_at,
+        },
+        _ => cycle,
+    };
     AlertState {
-        cycle_start,
+        cycle_start: cycle.day,
+        cycle_at: cycle.at,
         level,
         notified_at: if notified {
             now
@@ -144,11 +198,12 @@ pub fn apply_keyed(
     title: &str,
     level: Level,
     text: &dyn Fn(Level) -> String,
-    cycle_start: Date,
+    cycle: impl Into<Cycle>,
     now: Timestamp,
 ) -> Result<bool> {
+    let cycle = cycle.into();
     let prev = load_state(store, key)?;
-    let alert = decide(prev.as_ref(), level, cycle_start, now);
+    let alert = decide(prev.as_ref(), level, cycle, now);
     let mut shown = false;
     if let Some(alert) = alert {
         match notifier.notify(title, &text(alert.level)) {
@@ -159,7 +214,7 @@ pub fn apply_keyed(
             }
         }
     }
-    let next = next_state(prev.as_ref(), level, cycle_start, now, shown);
+    let next = next_state(prev.as_ref(), level, cycle, now, shown);
     store.set_meta(key, &serde_json::to_string(&next)?)?;
     Ok(shown)
 }
@@ -220,6 +275,7 @@ mod tests {
     fn state(level: Level, at: &str) -> AlertState {
         AlertState {
             cycle_start: d("2026-12-01"),
+            cycle_at: None,
             level,
             notified_at: t(at),
         }
@@ -281,6 +337,74 @@ mod tests {
                 level: Level::Warning
             })
         );
+    }
+
+    /// Run `apply_keyed` for a window that starts at `start`, observed at `now`.
+    fn weekly(store: &Store, rec: &Recorder, level: Level, start: &str, now: &str) -> bool {
+        apply_keyed(
+            store,
+            rec,
+            CODEX_STATE_KEY,
+            CODEX_TITLE,
+            level,
+            &|_| "weekly".to_string(),
+            Cycle::starting(t(start)),
+            t(now),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reset_time_jittering_across_midnight_is_the_same_cycle() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recorder::default();
+        let w = |start: &str, now: &str| weekly(&store, &rec, Level::Warning, start, now);
+        assert!(w("2026-12-17T23:59:58Z", "2026-12-19T10:00:00Z"));
+        assert!(!w("2026-12-18T00:00:01Z", "2026-12-19T11:00:00Z"));
+        assert!(!w("2026-12-17T23:59:58Z", "2026-12-19T12:00:00Z"));
+        assert!(!w("2026-12-18T00:00:01Z", "2026-12-19T13:00:00Z"));
+        // The daily reminder still counts from the first toast.
+        assert!(w("2026-12-18T00:00:01Z", "2026-12-20T10:00:00Z"));
+        // A higher level is news in the same cycle.
+        assert!(weekly(
+            &store,
+            &rec,
+            Level::Critical,
+            "2026-12-17T23:59:58Z",
+            "2026-12-20T11:00:00Z"
+        ));
+        // A really new window is a new cycle, even one day later (a free reset).
+        assert!(w("2026-12-19T05:00:00Z", "2026-12-20T12:00:00Z"));
+    }
+
+    #[test]
+    fn small_jitters_do_not_add_up_to_a_new_cycle_or_hide_one() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recorder::default();
+        let w = |start: &str, now: &str| weekly(&store, &rec, Level::Warning, start, now);
+        assert!(w("2026-12-17T23:30:00Z", "2026-12-19T10:00:00Z"));
+        assert!(!w("2026-12-18T00:20:00Z", "2026-12-19T11:00:00Z"));
+        // 100 minutes from the first one: not jitter any more.
+        assert!(w("2026-12-18T01:10:00Z", "2026-12-19T12:00:00Z"));
+        // Two windows on one day stay one cycle (as before), and the second
+        // one may jitter across midnight as well.
+        assert!(!w("2026-12-18T23:59:00Z", "2026-12-19T13:00:00Z"));
+        assert!(!w("2026-12-19T00:01:00Z", "2026-12-19T14:00:00Z"));
+    }
+
+    #[test]
+    fn a_state_saved_by_v020_is_still_understood() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recorder::default();
+        store
+            .set_meta(
+                CODEX_STATE_KEY,
+                r#"{"cycle_start":"2026-12-17","level":"warning","notified_at":"2026-12-19T10:00:00Z"}"#,
+            )
+            .unwrap();
+        let w = |start: &str, now: &str| weekly(&store, &rec, Level::Warning, start, now);
+        assert!(!w("2026-12-17T23:59:58Z", "2026-12-19T11:00:00Z"));
+        assert!(!w("2026-12-18T00:00:01Z", "2026-12-19T12:00:00Z"));
     }
 
     #[test]

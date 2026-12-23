@@ -228,15 +228,37 @@ fn run_collect(store: &Store, sources: &[Source]) -> bool {
             Source::ClaudeTokens => collect_tokens(store, tokens::CLAUDE),
             Source::CodexTokens => collect_tokens(store, tokens::CODEX),
         };
-        if let Err(e) = result {
-            all_ok = false;
-            eprintln!("agent-meter: error: {}: {e:#}", source.name());
-        }
+        all_ok &= finish_source(store, *source, result);
+    }
+    if let Err(e) = collect::prune(store, Timestamp::now()) {
+        eprintln!("agent-meter: warning: removing old rows: {e:#}");
     }
     all_ok
 }
 
-fn collect_github(store: &Store) -> Result<()> {
+/// Report the outcome of one source on stderr and remember it for `status`: a
+/// scheduled run has no visible stderr. Returns false when the source failed.
+fn finish_source(store: &Store, source: Source, result: Collected) -> bool {
+    let (ok, problem) = match result {
+        Ok(problem) => (true, problem),
+        Err(e) => {
+            eprintln!("agent-meter: error: {}: {e:#}", source.name());
+            (false, Some(format!("{e:#}")))
+        }
+    };
+    if let Err(e) =
+        collect::record_problem(store, source.name(), Timestamp::now(), problem.as_deref())
+    {
+        eprintln!("agent-meter: warning: {}: {e:#}", source.name());
+    }
+    ok
+}
+
+/// What collecting a source gives: `Err` when it failed, `Ok(Some(..))` when it
+/// worked but something worth showing in `status` is missing.
+type Collected = Result<Option<String>>;
+
+fn collect_github(store: &Store) -> Collected {
     let started = Instant::now();
     let now = Timestamp::now();
     let (cycle_start, _) = billing::cycle_for(time::utc_date(now));
@@ -244,12 +266,13 @@ fn collect_github(store: &Store) -> Result<()> {
     let summary = collect::collect(&client, store, cycle_start, &Prices::default(), now)?;
     println!(
         "Collected GitHub Actions since {}: {} private repos scanned, {} public skipped, \
-         {} runs ({} unchanged), {} jobs stored; {} API calls in {:.1}s",
+         {} runs ({} unchanged, {} checked again), {} jobs stored; {} API calls in {:.1}s",
         time::day_key(cycle_start),
         summary.private_scanned,
         summary.public_repos,
         summary.runs_seen,
         summary.runs_skipped,
+        summary.runs_rechecked,
         summary.jobs_stored,
         client.calls(),
         started.elapsed().as_secs_f64()
@@ -263,11 +286,11 @@ fn collect_github(store: &Store) -> Result<()> {
             eprintln!("  {repo}: {err}");
         }
     }
-    Ok(())
+    Ok(summary.problem())
 }
 
 /// The official app-server first; the session logs only if it cannot be read.
-fn collect_codex(store: &Store) -> Result<()> {
+fn collect_codex(store: &Store) -> Collected {
     let started = Instant::now();
     let now = Timestamp::now();
     let dir = codex::sessions_dir().context("cannot determine the Codex folder")?;
@@ -275,6 +298,7 @@ fn collect_codex(store: &Store) -> Result<()> {
     let reader = app_server
         .as_ref()
         .map(|r| r as &dyn codex_rpc::LimitsReader);
+    let mut problem = None;
     match codex::collect_preferred(store, reader, &dir, now)? {
         codex::Collected::Live { new_snapshots } => {
             collect::set_collected(store, codex::SOURCE, now)?;
@@ -307,18 +331,22 @@ fn collect_codex(store: &Store) -> Result<()> {
                     s.files_failed
                 );
             }
+            // Without the CLI the logs are the normal source, not a problem.
+            if app_server.is_some() {
+                problem = Some(format!("app-server not read: {live_error}"));
+            }
         }
     }
-    Ok(())
+    Ok(problem)
 }
 
 /// `claude -p /usage`: no model call, so no tokens (guarded on every run).
-fn collect_claude(store: &Store) -> Result<()> {
+fn collect_claude(store: &Store) -> Collected {
     let started = Instant::now();
     let now = Timestamp::now();
     let Some(runner) = claude::runner() else {
         println!("Claude Code: CLI not found (set AGENT_METER_CLAUDE_PATH), skipped");
-        return Ok(());
+        return Ok(None);
     };
     let tz = time::system_zone()?;
     match claude::collect(store, &runner, notify::platform().as_ref(), now, &tz)? {
@@ -340,12 +368,12 @@ fn collect_claude(store: &Store) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Token totals from local logs. A problem is a warning only: tokens never
 /// make collect fail or raise alerts.
-fn collect_tokens(store: &Store, source: &str) -> Result<()> {
+fn collect_tokens(store: &Store, source: &str) -> Collected {
     let started = Instant::now();
     let (label, dir) = if source == tokens::CLAUDE {
         ("Claude Code", tokens::claude_dir())
@@ -353,8 +381,9 @@ fn collect_tokens(store: &Store, source: &str) -> Result<()> {
         ("Codex", codex::sessions_dir())
     };
     let Some(dir) = dir else {
-        eprintln!("agent-meter: warning: {label} tokens: cannot determine the folder");
-        return Ok(());
+        let problem = "cannot determine the folder";
+        eprintln!("agent-meter: warning: {label} tokens: {problem}");
+        return Ok(Some(problem.to_string()));
     };
     let result = time::system_zone().and_then(|tz| {
         if source == tokens::CLAUDE {
@@ -373,36 +402,39 @@ fn collect_tokens(store: &Store, source: &str) -> Result<()> {
                 s.duplicates,
                 started.elapsed().as_secs_f64()
             );
-            if s.files_failed > 0 {
-                eprintln!(
-                    "agent-meter: warning: {} {label} files could not be read",
-                    s.files_failed
-                );
+            if s.files_failed == 0 {
+                return Ok(None);
             }
+            let problem = format!("{} {label} files could not be read", s.files_failed);
+            eprintln!("agent-meter: warning: {problem}");
+            Ok(Some(problem))
         }
-        Err(e) => eprintln!("agent-meter: warning: {label} tokens: {e:#}"),
+        Err(e) => {
+            eprintln!("agent-meter: warning: {label} tokens: {e:#}");
+            Ok(Some(format!("{e:#}")))
+        }
     }
-    Ok(())
 }
 
 /// Activity (local database) and quota (official CLI), independently: one
 /// failing does not drop the other. Both are reported; any failure is an error.
-fn collect_antigravity(store: &Store) -> Result<()> {
+fn collect_antigravity(store: &Store) -> Collected {
     let activity = collect_antigravity_activity(store);
-    if let Err(e) = &activity {
-        eprintln!("agent-meter: error: antigravity activity: {e:#}");
-    }
     let quota = collect_antigravity_quota(store);
+    let mut errors = Vec::new();
+    if let Err(e) = &activity {
+        errors.push(format!("activity: {e:#}"));
+    }
     if let Err(e) = &quota {
-        eprintln!("agent-meter: error: antigravity quota: {e:#}");
+        errors.push(format!("quota: {e:#}"));
     }
-    if activity.is_err() || quota.is_err() {
-        anyhow::bail!("Antigravity collect incomplete");
+    if !errors.is_empty() {
+        anyhow::bail!("{}", errors.join("; "));
     }
-    Ok(())
+    activity
 }
 
-fn collect_antigravity_activity(store: &Store) -> Result<()> {
+fn collect_antigravity_activity(store: &Store) -> Collected {
     let now = Timestamp::now();
     let db = antigravity::db_path().context("cannot determine the home directory")?;
     let tz = time::system_zone()?;
@@ -410,6 +442,7 @@ fn collect_antigravity_activity(store: &Store) -> Result<()> {
         antigravity::Outcome::NotInstalled => println!("Antigravity: not installed, skipped"),
         antigravity::Outcome::Unavailable(why) => {
             eprintln!("agent-meter: warning: Antigravity data unavailable: {why}");
+            return Ok(Some(format!("activity unavailable: {why}")));
         }
         antigravity::Outcome::Collected {
             conversations,
@@ -421,7 +454,7 @@ fn collect_antigravity_activity(store: &Store) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn collect_antigravity_quota(store: &Store) -> Result<()> {
@@ -453,12 +486,15 @@ struct StatusData {
     public_repos: i64,
     private_repos: i64,
     collected_at: Option<Timestamp>,
+    refusals: Option<store::Refusals>,
     codex: Option<codex::CodexData>,
     codex_collected: bool,
     antigravity: Option<antigravity::AntigravityData>,
     claude: Option<claude::ClaudeData>,
     claude_tokens: Option<tokens::Totals>,
     codex_tokens: Option<tokens::Totals>,
+    /// What went wrong in the last collect, per source.
+    problems: Vec<(String, collect::Problem)>,
 }
 
 impl StatusData {
@@ -475,6 +511,7 @@ impl StatusData {
             public_repos: store.repo_count(false)?,
             private_repos: store.repo_count(true)?,
             collected_at: collect::get_collected(store, "github")?,
+            refusals: store.refusals(cycle_start, cycle_end)?,
             codex: codex::load(store)?,
             codex_collected: collect::get_collected(store, codex::SOURCE)?.is_some(),
             antigravity: antigravity::load(store, today)?,
@@ -482,6 +519,7 @@ impl StatusData {
             // A token problem must not hide the limits: it just shows no line.
             claude_tokens: tokens::load(store, tokens::CLAUDE, today).unwrap_or(None),
             codex_tokens: tokens::load(store, tokens::CODEX, today).unwrap_or(None),
+            problems: collect::problems(store, &Source::ALL.map(Source::name))?,
         })
     }
 
@@ -495,6 +533,7 @@ impl StatusData {
             public_repos: self.public_repos,
             private_repos: self.private_repos,
             collected_at: self.collected_at,
+            refusals: self.refusals,
         }
     }
 }
@@ -506,9 +545,26 @@ fn run_status(store: &Store) -> Result<u8> {
     Ok(code)
 }
 
+/// The sections of all sources, then what went wrong in the last collect. The
+/// problems do not change the exit code: it describes the limits.
+fn render_status(data: &StatusData, tz: &TimeZone) -> (String, u8) {
+    let (mut text, code) = render_sources(data, tz);
+    if !data.problems.is_empty() {
+        text.push('\n');
+    }
+    for (source, p) in &data.problems {
+        text.push_str(&format!(
+            "Last collect problem, {source} ({}): {}\n",
+            status::age(data.now.duration_since(p.at)),
+            p.message
+        ));
+    }
+    (text, code)
+}
+
 /// GitHub, Codex, Antigravity, then Claude Code. The exit code is the worst level
 /// across sources; 1 when no source has any data.
-fn render_status(data: &StatusData, tz: &TimeZone) -> (String, u8) {
+fn render_sources(data: &StatusData, tz: &TimeZone) -> (String, u8) {
     let mut sections: Vec<String> = Vec::new();
     let mut code = 0;
     let mut any_data = false;
@@ -720,13 +776,75 @@ mod tests {
             public_repos: 0,
             private_repos: 0,
             collected_at: None,
+            refusals: None,
             codex: None,
             codex_collected: false,
             antigravity: None,
             claude: None,
             claude_tokens: None,
             codex_tokens: None,
+            problems: vec![],
         }
+    }
+
+    #[test]
+    fn collect_outcomes_are_remembered_for_status() {
+        let store = Store::open_in_memory().unwrap();
+        let names = Source::ALL.map(Source::name);
+        let seen = || -> Vec<(String, String)> {
+            collect::problems(&store, &names)
+                .unwrap()
+                .into_iter()
+                .map(|(s, p)| (s, p.message))
+                .collect()
+        };
+        assert!(!finish_source(
+            &store,
+            Source::Codex,
+            Err(anyhow::anyhow!("timed out"))
+        ));
+        // A warning does not fail the collect but is remembered as well.
+        assert!(finish_source(
+            &store,
+            Source::Github,
+            Ok(Some("1 repo skipped".into()))
+        ));
+        assert_eq!(
+            seen(),
+            vec![
+                ("github".to_string(), "1 repo skipped".to_string()),
+                ("codex".to_string(), "timed out".to_string()),
+            ]
+        );
+        assert!(finish_source(&store, Source::Codex, Ok(None)));
+        assert!(finish_source(&store, Source::Github, Ok(None)));
+        assert!(seen().is_empty());
+    }
+
+    #[test]
+    fn status_shows_collect_problems_without_changing_the_exit_code() {
+        let problem = || {
+            vec![(
+                "codex".to_string(),
+                collect::Problem {
+                    at: "2026-12-19T16:00:00Z".parse().unwrap(),
+                    message: "timed out".into(),
+                },
+            )]
+        };
+        let line = "Last collect problem, codex (2 h ago): timed out\n";
+        let mut data = empty_data("2026-12-19T18:00:00Z");
+        data.problems = problem();
+        let (text, code) = render_status(&data, &TimeZone::UTC);
+        assert_eq!(code, 1);
+        assert!(
+            text.starts_with("No data yet") && text.ends_with(line),
+            "{text}"
+        );
+        data.codex = Some(codex_data(10.0));
+        let (text, code) = render_status(&data, &TimeZone::UTC);
+        assert_eq!(code, 0);
+        assert!(text.ends_with(&format!("\n\n{line}")), "{text}");
     }
 
     fn codex_data(weekly: f64) -> codex::CodexData {
