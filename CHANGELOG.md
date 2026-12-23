@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- GitHub Actions jobs that never got a runner now cost nothing. When a private account runs out of included minutes, GitHub creates jobs that end at once without a runner; each was billed as a full minute, so the estimate and the forecast were wrong exactly while the account was blocked. Jobs cancelled in the queue are covered too.
+- Jobs already stored by 0.2.0 or older are corrected: finished runs of the current cycle with billed, unsuccessful jobs are fetched once more (at most 100 runs per collect).
+- An idle Codex 5-hour window (0% used) reports a reset time that moves with the clock; it no longer adds a database row on every collect.
+- An alert is no longer repeated when the reported reset time jitters across midnight UTC.
+
+### Added
+
+- `status` says `BLOCKED` when GitHub is refusing to start jobs, until a later job starts normally.
+- `status` shows the last collect problem of every source, so failures of the hidden scheduled task are visible. The exit code still describes the limits only.
+- Limit snapshots older than 40 days (except the newest one of every window) and the read positions of log files deleted long ago are removed on `collect`.
+
+### Compatibility
+
+- The database gets one new column on first use. Existing databases keep working, and 0.2.0 can still open an upgraded one.
+
 ## [0.2.0] - 2026-12-22
 
 ### Changed

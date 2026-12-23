@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-22, Claude
+Updated: 2026-12-23, Claude
 
 ## Goal
 v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish and known limits (v0.2.0 went out on 2026-12-22).
@@ -55,7 +55,7 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 
 
 ## In progress
-- Nothing open. Old feature branches on origin are merged leftovers.
+- Branch `fix/unstarted-jobs-and-pruning` (pull request open, not merged): unstarted GitHub jobs cost 0, pruning, collect problems in `status`, alert jitter. Old feature branches on origin are merged leftovers.
 
 ## Done recently
 - 2026-12-22 Released v0.2.0 (user's "да"; PR #12, squash f38254b): https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0. The downloaded files were checked: both checksums match, the Windows exe reports 0.2.0, `status --demo` exits 2. The laptop runs 0.2.0 from `~/.agent-meter` (`status` reads the existing database).
@@ -77,14 +77,12 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - Filtered run listings are capped at 1000 results by GitHub; not handled yet (warn when reached).
 - Not verified on a real "re-run failed jobs" run that `filter=all` cannot double-count copied jobs.
 - Larger runners are priced as standard; archived repos are still scanned; ~2 s per API call (a full collect takes minutes) - investigate before scheduling.
+- A refused job is recognised by its missing runner; a job GitHub failed to place for another reason (an outage, a retired image) looks the same and is also called refused.
 - Whether a Free account is blocked or charged at 100% depends on the account's spending limit; not checked.
 
 ## Known limits of the Codex / Antigravity collectors (fix later)
-- `limit_snapshots` and `file_cursors` are never pruned.
-- Collect failures in the hidden scheduled task are only visible via the task's exit code; store the last error per source and show it in `status`.
+- A scheduled run killed by its time limit leaves no stored problem; only the age of the data shows it.
 - An "unavailable" Antigravity DB (e.g. locked) hides previously collected activity in `status`.
-- If Codex `resets_at` jitters across midnight UTC, the alert cycle key changes and may re-toast.
-- An idle Codex 5h window (0% used) reports a rolling reset time (now + 5 h), so every collect stores a new snapshot; a few consecutive identical snapshots also exist from the old logs/app-server flapping. Harmless, but the table grows; treat a moving reset at 0% as unchanged.
 
 ## Open questions
 - GUI toolkit question from the practices review (Tauri vs Slint/egui): agent-meter has no GUI and does not use the Tauri framework; `tauri-winrt-notification` is only a toast library. Nothing to switch unless a tray UI is wanted.
@@ -110,12 +108,17 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - 2026-12-22 - Until 2026-12-25 the agent may merge this wave's PRs into main without a separate "да" once checks are green (user, via the dispatcher chat); releases and anything that deploys still need the user's "да".
 - 2026-12-19 - Static HTML report instead of a web server in v1 - same screenshots, far less code (advisor review).
 
+- 2026-12-23 - A job without a runner and without steps never started and costs 0. Older rows carry no runner data, so nothing is guessed: finished runs of the current cycle with billed, unsuccessful jobs are fetched once more (100 per collect), older cycles stay as they are.
+- 2026-12-23 - `jobs.started` is a nullable column and the schema version stays 1, so v0.2.0 can still open an upgraded database.
+- 2026-12-23 - Limit snapshots are kept for 40 days plus the newest per window; a cursor is dropped only when its file is gone and older than 40 days, so nothing can be counted twice.
+- 2026-12-23 - Alert cycles are compared by the exact reset time with a tolerance of one hour, or by the UTC day as before.
+
 ## Next steps
-1. Fix the cheapest known limits: treat a moving Codex 5h reset at 0% as unchanged; prune `limit_snapshots` / `file_cursors`; store the last collect error per source and show it in `status`.
-2. GitHub estimator limits (1000-run cap warning, re-runs of older runs).
+1. GitHub estimator limits (re-runs of older runs).
 
 ## Waiting for the user's "да"
-- Any further release / tag.
+- Any further release / tag (0.2.1 with the fixes under Unreleased).
+- Should `BLOCKED` (GitHub refuses to start jobs) also raise the exit code and a toast? Now it is only a line in `status`.
 - Changing GitHub token scopes, the scheduled task, or the agent setup (agent-config).
 
 ## Agreements with the user
