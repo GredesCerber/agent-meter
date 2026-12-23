@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format is based on
 
 - GitHub Actions jobs that never got a runner now cost nothing. When a private account runs out of included minutes, GitHub creates jobs that end at once without a runner; each was billed as a full minute, so the estimate and the forecast were wrong exactly while the account was blocked. Jobs cancelled in the queue are covered too.
 - Jobs already stored by 0.2.0 or older are corrected: finished runs of the current cycle with billed, unsuccessful jobs are fetched once more (at most 100 runs per collect). If that request fails, new data is still stored and the run is tried again next time.
-- Jobs on your own runner are free also when their label does not say `self-hosted`.
+- Jobs on your own runner are free also when their label does not say `self-hosted` (successful jobs stored by 0.2.0 keep their cost until the cycle ends).
 - An idle Codex 5-hour window (0% used) reports a reset time that moves with the clock; it no longer adds a database row on every collect.
 - An alert is no longer repeated when the reported reset time jitters across midnight UTC.
 
