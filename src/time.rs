@@ -333,6 +333,7 @@ mod tests {
         pinned(
             AlertState {
                 cycle_start: parse_day("2026-12-01").unwrap(),
+                cycle_at: None,
                 level: Level::Warning,
                 notified_at: at(0),
             },

@@ -17,11 +17,12 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::alert::Cycle;
 use crate::codex_rpc::{Credits, Limits};
 use crate::forecast::Level;
 use crate::jsonl;
 use crate::status::age;
-use crate::store::{FileCursor, Store};
+use crate::store::{FileCursor, Snapshot, Store};
 use crate::time;
 
 pub const SOURCE: &str = "codex";
@@ -40,6 +41,7 @@ const STALE_AFTER: SignedDuration = SignedDuration::from_hours(6);
 const WEEK: SignedDuration = SignedDuration::from_hours(168);
 const WARN_PCT: f64 = 80.0;
 pub const WEEKLY: &str = "weekly";
+const FIVE_HOURS: &str = "5h";
 
 /// One rate-limit window as seen in a single event.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +201,37 @@ pub struct Latest {
     pub reached: Option<String>,
 }
 
+/// Store one observation of a window unless nothing changed. Returns whether a
+/// row was added. An idle 5-hour window (0% used) has no real reset time: Codex
+/// reports "now + 5 h" each time. That is no change, but the stored row follows
+/// it: with the old reset time `status` would soon call the window reset, and
+/// with the old observation time an older log entry could pass for the newest.
+fn store_window(store: &Store, w: &WindowObs, observed_at: Timestamp) -> Result<bool> {
+    if w.window == FIVE_HOURS
+        && w.used_pct == 0.0
+        && let Some(resets_at) = w.resets_at
+        && let Some(prev) = store.snapshot_before(SOURCE, &w.window, &time::millis(observed_at))?
+        && prev.used_pct == 0.0
+        && let Some(stored) = prev.resets_at.as_deref().and_then(time::parse_stored)
+    {
+        let moved = Snapshot {
+            observed_at: time::millis(observed_at),
+            resets_at: Some(time::millis(resets_at.max(stored))),
+            ..prev.clone()
+        };
+        store.move_snapshot(SOURCE, &prev.observed_at, &moved)?;
+        return Ok(false);
+    }
+    jsonl::store_if_changed(
+        store,
+        SOURCE,
+        &w.window,
+        observed_at,
+        w.used_pct,
+        w.resets_at,
+    )
+}
+
 /// Store the events: a snapshot only when a window's value or reset time
 /// differs from the stored snapshot just before it. Returns rows added.
 fn store_events(store: &Store, events: &mut [Event]) -> Result<usize> {
@@ -206,14 +239,7 @@ fn store_events(store: &Store, events: &mut [Event]) -> Result<usize> {
     let mut added = 0;
     for ev in events.iter() {
         for w in &ev.windows {
-            if jsonl::store_if_changed(
-                store,
-                SOURCE,
-                &w.window,
-                ev.observed_at,
-                w.used_pct,
-                w.resets_at,
-            )? {
+            if store_window(store, w, ev.observed_at)? {
                 added += 1;
             }
         }
@@ -306,7 +332,7 @@ pub fn store_live(store: &Store, limits: &Limits, now: Timestamp) -> Result<usiz
     let stored = (|| -> Result<usize> {
         let mut added = 0;
         for w in &limits.windows {
-            if jsonl::store_if_changed(store, SOURCE, &w.window, now, w.used_pct, w.resets_at)? {
+            if store_window(store, w, now)? {
                 added += 1;
             }
         }
@@ -504,13 +530,13 @@ pub fn level(d: &CodexData, now: Timestamp) -> Level {
 
 /// Identifies the weekly cycle for alert deduplication: the start of the
 /// current weekly window (reset time minus 7 days), else the given day.
-pub fn cycle_start(d: &CodexData, today: Date) -> Date {
+pub fn cycle_start(d: &CodexData, today: Date) -> Cycle {
     d.windows
         .iter()
         .find(|w| w.window == WEEKLY)
         .and_then(|w| w.resets_at)
         .and_then(|r| r.checked_sub(WEEK).ok())
-        .map_or(today, time::utc_date)
+        .map_or(today.into(), Cycle::starting)
 }
 
 pub fn when(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
@@ -953,6 +979,64 @@ mod tests {
         assert!(!text.contains("free full reset"), "{text}");
     }
 
+    fn five_hours(used: f64, resets: &str) -> Limits {
+        let mut l = live_limits(52.0, "2026-12-26T00:35:00Z");
+        l.windows[0].used_pct = used;
+        l.windows[0].resets_at = Some(t(resets));
+        l
+    }
+
+    #[test]
+    fn an_idle_five_hour_window_does_not_add_a_row_per_collect() {
+        let store = Store::open_in_memory().unwrap();
+        let put = |used: f64, at: &str, resets: &str| {
+            store_live(&store, &five_hours(used, resets), t(at)).unwrap()
+        };
+        // Idle: Codex reports "now + 5 h" every time.
+        assert_eq!(put(0.0, "2026-12-19T10:00:00Z", "2026-12-19T15:00:00Z"), 2);
+        assert_eq!(put(0.0, "2026-12-19T11:00:00Z", "2026-12-19T16:00:00Z"), 0);
+        assert_eq!(put(0.0, "2026-12-19T17:00:00Z", "2026-12-19T22:00:00Z"), 0);
+        assert_eq!(store.snapshot_count(SOURCE).unwrap(), 2);
+        // The status still shows the newest reset, not "reset at 15:00".
+        let d = load(&store).unwrap().unwrap();
+        assert_eq!(d.windows[0].resets_at, Some(t("2026-12-19T22:00:00Z")));
+        // Real use is stored, and so is a moved reset above 0%.
+        assert_eq!(put(2.0, "2026-12-19T18:00:00Z", "2026-12-19T23:00:00Z"), 1);
+        assert_eq!(put(2.0, "2026-12-19T19:00:00Z", "2026-12-20T00:00:00Z"), 1);
+        // Back to 0% after the reset is a change.
+        assert_eq!(put(0.0, "2026-12-20T01:00:00Z", "2026-12-20T06:00:00Z"), 1);
+        // An older reset time (a log read again) never moves it back.
+        assert_eq!(put(0.0, "2026-12-20T02:00:00Z", "2026-12-20T05:00:00Z"), 0);
+        let d = load(&store).unwrap().unwrap();
+        assert_eq!(d.windows[0].resets_at, Some(t("2026-12-20T06:00:00Z")));
+    }
+
+    #[test]
+    fn an_older_log_entry_does_not_replace_a_newer_idle_reading() {
+        let store = Store::open_in_memory().unwrap();
+        let put = |used: f64, at: &str, resets: &str| {
+            store_live(&store, &five_hours(used, resets), t(at)).unwrap()
+        };
+        put(0.0, "2026-12-19T10:00:00Z", "2026-12-19T15:00:00Z");
+        // Used up at 11:00 (only the log knows), then a free reset, idle at 12:00.
+        put(0.0, "2026-12-19T12:00:00Z", "2026-12-19T17:00:00Z");
+        let mut log = [Event {
+            observed_at: t("2026-12-19T11:00:00Z"),
+            plan: None,
+            reached: None,
+            windows: five_hours(100.0, "2026-12-19T16:00:00Z").windows,
+        }];
+        store_events(&store, &mut log).unwrap();
+        let d = load(&store).unwrap().unwrap();
+        assert_eq!(d.windows[0].used_pct, 0.0);
+        // The same reading twice (a log read again) is not an error.
+        put(0.0, "2026-12-19T12:00:00Z", "2026-12-19T17:00:00Z");
+        put(0.0, "2026-12-19T13:00:00Z", "2026-12-19T18:00:00Z");
+        put(0.0, "2026-12-19T12:00:00Z", "2026-12-19T17:00:00Z");
+        let d = load(&store).unwrap().unwrap();
+        assert_eq!(d.windows[0].resets_at, Some(t("2026-12-19T18:00:00Z")));
+    }
+
     struct FakeReader(Result<Limits, String>);
     impl crate::codex_rpc::LimitsReader for FakeReader {
         fn read(&self) -> Result<Limits> {
@@ -1061,6 +1145,6 @@ mod tests {
     fn cycle_start_follows_the_weekly_reset() {
         let d = data(2.0, 52.0, None);
         let today = "2026-12-19".parse().unwrap();
-        assert_eq!(cycle_start(&d, today), "2026-12-17".parse().unwrap());
+        assert_eq!(cycle_start(&d, today).day, "2026-12-17".parse().unwrap());
     }
 }

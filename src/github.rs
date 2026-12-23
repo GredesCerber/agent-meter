@@ -7,13 +7,16 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::secret::Secret;
 use crate::time;
 
 const API: &str = "https://api.github.com";
 pub const PER_PAGE: usize = 100;
+/// GitHub returns at most this many runs when the list is filtered, here by
+/// `created` (docs: "List workflow runs for a repository").
+pub const RUNS_CAP: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Repo {
@@ -48,6 +51,39 @@ pub struct Job {
     pub completed_at: Option<Timestamp>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// 0 or null when no runner picked the job up.
+    pub runner_id: Option<i64>,
+    /// Empty or null when no runner picked the job up.
+    pub runner_name: Option<String>,
+    pub runner_group_name: Option<String>,
+    /// Only their number matters.
+    pub steps: Option<Vec<IgnoredAny>>,
+}
+
+/// How GitHub names its own standard runners ("GitHub Actions 12") and their group.
+const GITHUB_RUNNER: &str = "GitHub Actions";
+
+impl Job {
+    /// The job ran on the user's own runner: neither the runner nor its group is
+    /// GitHub's. Its labels may not say so (`runs-on: my-box`). Without both
+    /// names nothing is claimed.
+    pub fn on_own_runner(&self) -> bool {
+        let foreign = |name: &Option<String>| {
+            name.as_deref()
+                .is_some_and(|n| !n.is_empty() && !n.starts_with(GITHUB_RUNNER))
+        };
+        foreign(&self.runner_name) && foreign(&self.runner_group_name)
+    }
+
+    /// No runner ever picked the job up: GitHub refused to start it (for
+    /// example because the included minutes are used up), or it was skipped or
+    /// cancelled in the queue. Such a job still has a start and an end time.
+    /// Any trace of a runner or a step means that it ran.
+    pub fn never_started(&self) -> bool {
+        self.runner_id.unwrap_or(0) == 0
+            && self.runner_name.as_deref().unwrap_or("").is_empty()
+            && self.steps.as_ref().is_none_or(Vec::is_empty)
+    }
 }
 
 fn one() -> i64 {
@@ -64,6 +100,18 @@ pub struct JobsPage {
     pub jobs: Vec<Job>,
 }
 
+/// The API rate limit is used up: further requests are pointless.
+#[derive(Debug)]
+pub struct RateLimited(pub String);
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
 /// What `collect` needs from GitHub; faked in tests.
 pub trait GithubApi {
     fn repos(&self) -> Result<Vec<Repo>>;
@@ -76,14 +124,23 @@ pub trait GithubApi {
 }
 
 /// Fetch pages until one is shorter than `per_page`.
-pub fn paginate<T>(per_page: usize, mut page: impl FnMut(u32) -> Result<Vec<T>>) -> Result<Vec<T>> {
+pub fn paginate<T>(per_page: usize, page: impl FnMut(u32) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    paginate_up_to(per_page, usize::MAX, page)
+}
+
+/// [`paginate`], but ask for no further page once `max` items have arrived.
+fn paginate_up_to<T>(
+    per_page: usize,
+    max: usize,
+    mut page: impl FnMut(u32) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
     let mut all = Vec::new();
     let mut n = 1;
     loop {
         let items = page(n)?;
         let short = items.len() < per_page;
         all.extend(items);
-        if short {
+        if short || all.len() >= max {
             return Ok(all);
         }
         n += 1;
@@ -181,7 +238,7 @@ impl Client {
                 header("x-ratelimit-remaining").as_deref(),
                 header("x-ratelimit-reset").as_deref(),
             ) {
-                bail!(msg);
+                return Err(RateLimited(msg).into());
             }
             match status {
                 401 => {
@@ -215,7 +272,7 @@ impl GithubApi for Client {
     }
 
     fn runs(&self, repo: &str, created_since: Date) -> Result<Vec<Run>> {
-        paginate(PER_PAGE, |page| {
+        paginate_up_to(PER_PAGE, RUNS_CAP, |page| {
             Ok(self
                 .get::<RunsPage>(
                     &format!("/repos/{repo}/actions/runs"),
@@ -289,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_runner_and_steps_never_started() {
+        let page: JobsPage =
+            serde_json::from_str(include_str!("../tests/fixtures/github_jobs_unstarted.json"))
+                .unwrap();
+        let got: Vec<bool> = page.jobs.iter().map(Job::never_started).collect();
+        // Any trace of a runner or a step means the job did run.
+        assert_eq!(got, vec![true, true, true, false, false]);
+        let named: Job = serde_json::from_str(
+            r#"{"id":1,"run_id":2,"status":"completed","runner_id":0,"runner_name":"r","steps":[]}"#,
+        )
+        .unwrap();
+        assert!(!named.never_started());
+    }
+
+    #[test]
     fn pagination_stops_on_short_page() {
         let mut calls = 0;
         let all = paginate(2, |p| {
@@ -302,6 +374,17 @@ mod tests {
         .unwrap();
         assert_eq!(all, vec![1, 2, 3, 4, 5]);
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn pagination_stops_at_the_cap() {
+        let mut calls = 0;
+        let all = paginate_up_to(2, 4, |_| {
+            calls += 1;
+            Ok(vec![0, 0])
+        })
+        .unwrap();
+        assert_eq!((all.len(), calls), (4, 2));
     }
 
     #[test]

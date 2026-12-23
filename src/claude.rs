@@ -20,7 +20,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::alert;
+use crate::alert::{self, Cycle};
 use crate::codex::WindowObs;
 use crate::forecast::Level;
 use crate::jsonl;
@@ -588,13 +588,13 @@ pub fn level(d: &ClaudeData, now: Timestamp) -> Level {
 
 /// Identifies the weekly cycle for alert deduplication: the start of the
 /// current 7-day window (reset time minus 7 days), else the given day.
-pub fn cycle_start(d: &ClaudeData, today: Date) -> Date {
+pub fn cycle_start(d: &ClaudeData, today: Date) -> Cycle {
     d.windows
         .iter()
         .find(|w| w.window == SEVEN_DAYS)
         .and_then(|w| w.resets_at)
         .and_then(|r| r.checked_sub(WEEK).ok())
-        .map_or(today, time::utc_date)
+        .map_or(today.into(), Cycle::starting)
 }
 
 /// "session", "week", "Fable week" for the status line.
@@ -1155,7 +1155,7 @@ mod tests {
     fn cycle_start_follows_the_weekly_reset() {
         let today = "2026-12-19".parse().unwrap();
         assert_eq!(
-            cycle_start(&data(1.0, 1.0, 1.0), today),
+            cycle_start(&data(1.0, 1.0, 1.0), today).day,
             "2026-12-17".parse().unwrap()
         );
         let unknown = ClaudeData {
@@ -1163,7 +1163,7 @@ mod tests {
             windows: vec![win("7d", 1.0, None)],
             disabled: None,
         };
-        assert_eq!(cycle_start(&unknown, today), today);
+        assert_eq!(cycle_start(&unknown, today).day, today);
     }
 
     #[test]

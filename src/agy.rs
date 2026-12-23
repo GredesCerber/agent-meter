@@ -18,6 +18,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::alert::Cycle;
 use crate::codex::when;
 use crate::forecast::Level;
 use crate::status::age;
@@ -414,10 +415,10 @@ fn worst_live(d: &QuotaData, now: Timestamp) -> Option<&BucketState> {
 
 /// Identifies the cycle for alert deduplication: the reset day of the worst
 /// live bucket, else the given day.
-pub fn cycle_start(d: &QuotaData, now: Timestamp, today: Date) -> Date {
+pub fn cycle_start(d: &QuotaData, now: Timestamp, today: Date) -> Cycle {
     worst_live(d, now)
         .and_then(|b| b.resets_at)
-        .map_or(today, time::utc_date)
+        .map_or(today.into(), Cycle::starting)
 }
 
 fn entry(b: &BucketState, now: Timestamp, tz: &TimeZone) -> String {
@@ -719,8 +720,11 @@ mod tests {
         let now = t("2026-12-19T18:00:00Z");
         let today: Date = "2026-12-19".parse().unwrap();
         let d = data(90.0, "2026-12-21T21:09:00Z");
-        assert_eq!(cycle_start(&d, now, today), "2026-12-21".parse().unwrap());
+        assert_eq!(
+            cycle_start(&d, now, today).day,
+            "2026-12-21".parse().unwrap()
+        );
         let d = data(90.0, "2026-12-19T12:00:00Z");
-        assert_eq!(cycle_start(&d, now, today), today);
+        assert_eq!(cycle_start(&d, now, today).day, today);
     }
 }

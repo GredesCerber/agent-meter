@@ -4,7 +4,10 @@ use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
-use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
+use crate::forecast::{
+    Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level, level_code,
+};
+use crate::store::Refusals;
 use crate::time;
 
 const TOP_REPOS: usize = 10;
@@ -19,6 +22,7 @@ pub struct StatusInput<'a> {
     pub public_repos: i64,
     pub private_repos: i64,
     pub collected_at: Option<Timestamp>,
+    pub refusals: Option<Refusals>,
 }
 
 /// Forecast and alert level for the current cycle.
@@ -126,15 +130,60 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
         out.push_str("STALE: data is over a day old; run `agent-meter collect`.\n");
     }
 
-    let code = exit_code(&f);
-    if code == 3 {
+    let blocked = is_blocked(input, &f);
+    if let Some(r) = &input.refusals {
+        out.push_str(&refusals_text(r, blocked));
+    }
+
+    let budget_code = exit_code(&f);
+    if budget_code == 3 {
         out.push_str("CRITICAL: the included budget is used up.\n");
-    } else if code == 2 {
+    } else if budget_code == 2 {
         out.push_str(&format!(
             "WARNING: over {WARN_PCT:.0}% used or projected to run out this cycle.\n"
         ));
     }
+    let code = if blocked {
+        level_code(Level::Critical)
+    } else {
+        budget_code
+    };
     (out, code)
+}
+
+/// GitHub refuses to start jobs because of the budget. A single job without a
+/// runner may also be a GitHub outage, so it takes a second sign: refusals in
+/// two runs with no normal start in between, or a budget that is nearly used up.
+pub fn is_blocked(input: &StatusInput<'_>, f: &Forecast) -> bool {
+    input
+        .refusals
+        .is_some_and(|r| r.runs_since_start >= 2 || (r.runs_since_start == 1 && f.pct >= WARN_PCT))
+}
+
+fn refusals_text(r: &Refusals, blocked: bool) -> String {
+    let last = time::utc_date_time(r.last);
+    if blocked {
+        return format!(
+            "BLOCKED: GitHub is refusing to start jobs ({} this cycle, last {last} UTC, not billed). \
+             Usually the included minutes or a spending budget are used up; check the billing page.\n",
+            r.count
+        );
+    }
+    let jobs = if r.count == 1 {
+        "1 job was".to_string()
+    } else {
+        format!("{} jobs were", r.count)
+    };
+    if r.runs_since_start > 0 {
+        format!(
+            "{jobs} not started by GitHub this cycle (last {last} UTC, not billed); \
+             this may be an outage or the start of a block.\n"
+        )
+    } else {
+        format!(
+            "{jobs} not started by GitHub this cycle (not billed); later jobs started normally.\n"
+        )
+    }
 }
 
 fn reach_text(r: Reach) -> String {
@@ -198,7 +247,54 @@ mod tests {
             public_repos: 4,
             private_repos: 3,
             collected_at: collected.map(|c| c.parse().unwrap()),
+            refusals: None,
         }
+    }
+
+    #[test]
+    fn says_when_github_refuses_to_start_jobs() {
+        let mut i = input(&[], &[], Some("2026-12-19T12:00:00Z"));
+        assert!(!render(&i).0.contains("refus"));
+        let refusals = |count, runs_since_start| {
+            Some(Refusals {
+                count,
+                last: "2026-12-19T11:30:00Z".parse().unwrap(),
+                runs_since_start,
+            })
+        };
+        i.refusals = refusals(12, 2);
+        let (text, code) = render(&i);
+        assert!(
+            text.contains(
+                "BLOCKED: GitHub is refusing to start jobs (12 this cycle, last 2026-12-19 11:30:00 UTC, not billed)."
+            ),
+            "{text}"
+        );
+        assert_eq!(code, 3, "nothing runs, whatever the estimate says");
+        assert!(
+            !text.contains("CRITICAL"),
+            "the budget itself is fine: {text}"
+        );
+        i.refusals = refusals(1, 0);
+        let (text, code) = render(&i);
+        assert_eq!(code, 0, "over");
+        assert!(!text.contains("BLOCKED"), "{text}");
+        assert!(
+            text.contains("1 job was not started by GitHub this cycle (not billed); later jobs started normally.\n"),
+            "{text}"
+        );
+        // One failed start proves nothing at a low usage ...
+        i.refusals = refusals(1, 1);
+        let (text, code) = render(&i);
+        assert_eq!(code, 0);
+        assert!(!text.contains("BLOCKED"), "{text}");
+        assert!(text.contains("1 job was not started by GitHub"), "{text}");
+        // ... but it does when the budget is nearly used up.
+        let daily = [(d("2026-12-02"), 9.7)];
+        i.daily = &daily;
+        let (text, code) = render(&i);
+        assert_eq!(code, 3);
+        assert!(text.contains("BLOCKED"), "{text}");
     }
 
     #[test]

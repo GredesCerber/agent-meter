@@ -1,0 +1,84 @@
+{
+  "total_count": 5,
+  "jobs": [
+    {
+      "id": 2001,
+      "run_id": 601,
+      "run_attempt": 1,
+      "workflow_name": "CI",
+      "name": "refused, zero runner id",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-12-18T10:00:00Z",
+      "completed_at": "2026-12-18T10:00:03Z",
+      "labels": ["ubuntu-latest"],
+      "runner_id": 0,
+      "runner_name": "",
+      "steps": []
+    },
+    {
+      "id": 2002,
+      "run_id": 601,
+      "run_attempt": 1,
+      "workflow_name": "CI",
+      "name": "refused, null runner id",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-12-18T10:00:00Z",
+      "completed_at": "2026-12-18T10:00:04Z",
+      "labels": ["windows-latest"],
+      "runner_id": null,
+      "runner_name": null,
+      "steps": []
+    },
+    {
+      "id": 2003,
+      "run_id": 601,
+      "run_attempt": 1,
+      "workflow_name": "CI",
+      "name": "cancelled while queued",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "started_at": "2026-12-18T10:00:00Z",
+      "completed_at": "2026-12-18T10:07:00Z",
+      "labels": ["ubuntu-latest"],
+      "runner_id": 0,
+      "runner_name": "",
+      "steps": []
+    },
+    {
+      "id": 2004,
+      "run_id": 601,
+      "run_attempt": 1,
+      "workflow_name": "CI",
+      "name": "really ran and failed at once",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-12-18T09:00:00Z",
+      "completed_at": "2026-12-18T09:00:05Z",
+      "labels": ["ubuntu-latest"],
+      "runner_id": 14,
+      "runner_name": "GitHub Actions 14",
+      "steps": [
+        { "name": "Set up job", "status": "completed", "conclusion": "failure", "number": 1 }
+      ]
+    },
+    {
+      "id": 2005,
+      "run_id": 601,
+      "run_attempt": 1,
+      "workflow_name": "CI",
+      "name": "steps but no runner details",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-12-18T09:00:00Z",
+      "completed_at": "2026-12-18T09:01:05Z",
+      "labels": ["ubuntu-latest"],
+      "runner_id": null,
+      "runner_name": null,
+      "steps": [
+        { "name": "Set up job", "status": "completed", "conclusion": "success", "number": 1 }
+      ]
+    }
+  ]
+}

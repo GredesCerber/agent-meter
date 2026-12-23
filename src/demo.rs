@@ -45,6 +45,7 @@ pub fn status_data() -> StatusData {
         public_repos: 3,
         private_repos: 3,
         collected_at: Some(t("2026-12-19T17:50:00Z")),
+        refusals: None,
         codex: Some(codex::CodexData {
             plan: Some("plus".to_string()),
             reached: None,
@@ -124,6 +125,7 @@ pub fn status_data() -> StatusData {
             week: 3_100_000,
             models: vec![("gpt".to_string(), 3_100_000)],
         }),
+        problems: vec![],
     }
 }
 
