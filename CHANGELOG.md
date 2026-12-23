@@ -15,8 +15,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
-- `status` says `BLOCKED` when GitHub is refusing to start jobs, until a later job starts normally.
-- `status` shows the last collect problem of every source, so failures of the hidden scheduled task are visible. The exit code still describes the limits only.
+- `status` says `BLOCKED` when GitHub is refusing to start jobs, until a later job starts normally. Meanwhile it exits with `3`, and `collect --notify` shows a toast.
+- `status` shows the last collect problem of every source, so failures of the hidden scheduled task are visible. These problems do not change the exit code.
 - A warning, on stderr and in `status`, when a repository reaches the 1000 runs GitHub lists at most: older runs may be missing from the estimate.
 - Limit snapshots older than 40 days (except the newest one of every window) and the read positions of log files deleted long ago are removed on `collect`.
 

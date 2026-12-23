@@ -642,6 +642,37 @@ fn render_sources(data: &StatusData, tz: &TimeZone) -> (String, u8) {
     (sections.join("\n"), code)
 }
 
+/// The budget alert, or while GitHub refuses to start jobs the alert about
+/// that instead: it says more than an estimate.
+fn alert_github(store: &Store, notifier: &dyn notify::Notifier, data: &StatusData) -> Result<()> {
+    let Some(eval) = status::evaluate(&data.input()) else {
+        return Ok(());
+    };
+    let refused = data.refusals.filter(|r| r.ongoing);
+    // Also run when nothing is blocked, so that the next block is news again.
+    alert::apply_keyed(
+        store,
+        notifier,
+        alert::BLOCKED_STATE_KEY,
+        alert::TITLE,
+        refused.map_or(forecast::Level::Ok, |_| forecast::Level::Critical),
+        &|_| alert::blocked_body(refused.map_or(0, |r| r.count)),
+        data.cycle_start,
+        data.now,
+    )?;
+    if refused.is_none() {
+        alert::apply(
+            store,
+            notifier,
+            eval.level,
+            &eval.forecast,
+            data.cycle_start,
+            data.now,
+        )?;
+    }
+    Ok(())
+}
+
 /// Show toasts for the selected sources; problems are reported on stderr and
 /// never stop the other sources.
 fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]) {
@@ -654,15 +685,7 @@ fn run_alerts(store: &Store, notifier: &dyn notify::Notifier, sources: &[Source]
         }
     };
     if sources.contains(&Source::Github)
-        && let Some(eval) = status::evaluate(&data.input())
-        && let Err(e) = alert::apply(
-            store,
-            notifier,
-            eval.level,
-            &eval.forecast,
-            data.cycle_start,
-            data.now,
-        )
+        && let Err(e) = alert_github(store, notifier, &data)
     {
         eprintln!("agent-meter: error: github alert: {e:#}");
     }
@@ -794,6 +817,45 @@ mod tests {
             codex_tokens: None,
             problems: vec![],
         }
+    }
+
+    #[derive(Default)]
+    struct Toasts(std::cell::RefCell<Vec<String>>);
+    impl notify::Notifier for Toasts {
+        fn notify(&self, _: &str, body: &str) -> Result<()> {
+            self.0.borrow_mut().push(body.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_block_raises_its_own_toast_once() {
+        let store = Store::open_in_memory().unwrap();
+        let toasts = Toasts::default();
+        let at = |now: &str, used: f64, ongoing: Option<bool>| {
+            let mut data = empty_data(now);
+            data.collected_at = Some(data.now);
+            data.daily = vec![("2026-12-18".parse().unwrap(), used)];
+            data.refusals = ongoing.map(|ongoing| store::Refusals {
+                count: 4,
+                last: "2026-12-19T09:30:00Z".parse().unwrap(),
+                ongoing,
+            });
+            alert_github(&store, &toasts, &data).unwrap();
+            toasts.0.borrow_mut().drain(..).collect::<Vec<_>>()
+        };
+        let one = |got: Vec<String>, start: &str| {
+            assert!(got.len() == 1 && got[0].starts_with(start), "{got:?}");
+        };
+        let blocked = "GitHub is refusing to start jobs";
+        // The budget was announced first: the block is still news.
+        one(at("2026-12-19T09:00:00Z", 12.5, None), "Budget used up");
+        one(at("2026-12-19T10:00:00Z", 12.5, Some(true)), blocked);
+        assert!(at("2026-12-19T11:00:00Z", 12.5, Some(true)).is_empty());
+        one(at("2026-12-20T10:00:00Z", 12.5, Some(true)), blocked);
+        // Jobs start again, later a new block: news again, at any estimate.
+        assert!(at("2026-12-20T11:00:00Z", 0.1, Some(false)).is_empty());
+        one(at("2026-12-20T12:00:00Z", 0.1, Some(true)), blocked);
     }
 
     #[test]

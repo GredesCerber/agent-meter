@@ -4,7 +4,9 @@ use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::billing::{INCLUDED_USD, LINUX_EQ, linux_equivalent_minutes};
-use crate::forecast::{Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level};
+use crate::forecast::{
+    Forecast, Input, Level, Reach, WARN_PCT, exit_code, forecast, level, level_code,
+};
 use crate::store::Refusals;
 use crate::time;
 
@@ -132,14 +134,19 @@ pub fn render(input: &StatusInput<'_>) -> (String, u8) {
         out.push_str(&refusals_text(r));
     }
 
-    let code = exit_code(&f);
-    if code == 3 {
+    let budget_code = exit_code(&f);
+    if budget_code == 3 {
         out.push_str("CRITICAL: the included budget is used up.\n");
-    } else if code == 2 {
+    } else if budget_code == 2 {
         out.push_str(&format!(
             "WARNING: over {WARN_PCT:.0}% used or projected to run out this cycle.\n"
         ));
     }
+    let code = if input.refusals.is_some_and(|r| r.ongoing) {
+        level_code(Level::Critical)
+    } else {
+        budget_code
+    };
     (out, code)
 }
 
@@ -245,9 +252,14 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(code, 0, "the exit code follows the budget only");
+        assert_eq!(code, 3, "nothing runs, whatever the estimate says");
+        assert!(
+            !text.contains("CRITICAL"),
+            "the budget itself is fine: {text}"
+        );
         i.refusals = refusals(1, false);
-        let (text, _) = render(&i);
+        let (text, code) = render(&i);
+        assert_eq!(code, 0, "over");
         assert!(!text.contains("BLOCKED"), "{text}");
         assert!(
             text.contains("1 job was refused by GitHub this cycle (not billed); later jobs started normally.\n"),

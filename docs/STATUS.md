@@ -112,13 +112,13 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - 2026-12-23 - `jobs.started` is a nullable column and the schema version stays 1, so v0.2.0 can still open an upgraded database.
 - 2026-12-23 - Limit snapshots are kept for 40 days plus the newest per window; a cursor is dropped only when its file is gone and older than 40 days, so nothing can be counted twice.
 - 2026-12-23 - Alert cycles are compared by the exact reset time with a tolerance of one hour, or by the UTC day as before.
+- 2026-12-23 - While GitHub refuses to start jobs, `status` exits with 3 and `collect --notify` shows a separate toast (user).
 
 ## Next steps
 1. GitHub estimator limits (re-runs of older runs).
 
 ## Waiting for the user's "да"
 - Any further release / tag (0.2.1 with the fixes under Unreleased).
-- Should `BLOCKED` (GitHub refuses to start jobs) also raise the exit code and a toast? Now it is only a line in `status`.
 - Changing GitHub token scopes, the scheduled task, or the agent setup (agent-config).
 
 ## Agreements with the user

@@ -13,6 +13,8 @@ use crate::store::Store;
 use crate::time;
 
 pub const STATE_KEY: &str = "alert:github";
+/// Separate from the budget alert: a block is news even after "budget used up".
+pub const BLOCKED_STATE_KEY: &str = "alert:github-blocked";
 pub const TITLE: &str = "agent-meter: GitHub Actions";
 pub const CODEX_STATE_KEY: &str = "alert:codex";
 pub const CODEX_TITLE: &str = "agent-meter: Codex";
@@ -157,6 +159,14 @@ pub fn body(level: Level, f: &Forecast) -> String {
         text.push_str(&format!(" At the last 7 days' pace it runs out on {day}."));
     }
     text
+}
+
+/// Notification text while GitHub refuses to start jobs.
+pub fn blocked_body(count: i64) -> String {
+    format!(
+        "GitHub is refusing to start jobs ({count} this cycle). \
+         Usually the included minutes or a spending budget are used up; check the billing page."
+    )
 }
 
 fn load_state(store: &Store, key: &str) -> Result<Option<AlertState>> {
