@@ -77,7 +77,9 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - Filtered run listings are capped at 1000 results by GitHub: there is a warning, but the older runs are not fetched (splitting the cycle into date ranges would do it).
 - Not verified on a real "re-run failed jobs" run that `filter=all` cannot double-count copied jobs.
 - Larger runners are priced as standard; archived repos are still scanned; ~2 s per API call (a full collect takes minutes) - investigate before scheduling.
-- A refused job is recognised by its missing runner; a job GitHub failed to place for another reason (an outage, a retired image) looks the same and is also called refused.
+- A refused job is recognised by its missing runner; an outage looks the same. `BLOCKED` therefore needs refusals in two runs without a normal start in between, or 80% of the budget used; a longer outage can still raise a false alarm.
+- Not proven: jobs that are free on private repositories (Dependabot, Pages) may still start during a block and would then end `BLOCKED` too early.
+- Rechecks of old runs stop after 5 failures in a row; five runs that always fail would hold up older ones until the end of the cycle.
 - Whether a Free account is blocked or charged at 100% depends on the account's spending limit; not checked.
 
 ## Known limits of the Codex / Antigravity collectors (fix later)

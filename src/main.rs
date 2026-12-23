@@ -438,7 +438,7 @@ fn antigravity_outcome(activity: Collected, quota: Result<()>) -> Collected {
         problems.push(format!("quota: {e:#}"));
     }
     if failed {
-        anyhow::bail!("{}", problems.join("; "));
+        anyhow::bail!("{}", collect::join_problems(&problems));
     }
     Ok(problems.pop())
 }
@@ -648,7 +648,9 @@ fn alert_github(store: &Store, notifier: &dyn notify::Notifier, data: &StatusDat
     let Some(eval) = status::evaluate(&data.input()) else {
         return Ok(());
     };
-    let refused = data.refusals.filter(|r| r.ongoing);
+    let refused = data
+        .refusals
+        .filter(|_| status::is_blocked(&data.input(), &eval.forecast));
     // Also run when nothing is blocked, so that the next block is news again.
     alert::apply_keyed(
         store,
@@ -832,14 +834,14 @@ mod tests {
     fn a_block_raises_its_own_toast_once() {
         let store = Store::open_in_memory().unwrap();
         let toasts = Toasts::default();
-        let at = |now: &str, used: f64, ongoing: Option<bool>| {
+        let at = |now: &str, used: f64, runs: Option<i64>| {
             let mut data = empty_data(now);
             data.collected_at = Some(data.now);
             data.daily = vec![("2026-12-18".parse().unwrap(), used)];
-            data.refusals = ongoing.map(|ongoing| store::Refusals {
+            data.refusals = runs.map(|runs_since_start| store::Refusals {
                 count: 4,
                 last: "2026-12-19T09:30:00Z".parse().unwrap(),
-                ongoing,
+                runs_since_start,
             });
             alert_github(&store, &toasts, &data).unwrap();
             toasts.0.borrow_mut().drain(..).collect::<Vec<_>>()
@@ -850,12 +852,13 @@ mod tests {
         let blocked = "GitHub is refusing to start jobs";
         // The budget was announced first: the block is still news.
         one(at("2026-12-19T09:00:00Z", 12.5, None), "Budget used up");
-        one(at("2026-12-19T10:00:00Z", 12.5, Some(true)), blocked);
-        assert!(at("2026-12-19T11:00:00Z", 12.5, Some(true)).is_empty());
-        one(at("2026-12-20T10:00:00Z", 12.5, Some(true)), blocked);
+        one(at("2026-12-19T10:00:00Z", 12.5, Some(2)), blocked);
+        assert!(at("2026-12-19T11:00:00Z", 12.5, Some(2)).is_empty());
+        one(at("2026-12-20T10:00:00Z", 12.5, Some(2)), blocked);
         // Jobs start again, later a new block: news again, at any estimate.
-        assert!(at("2026-12-20T11:00:00Z", 0.1, Some(false)).is_empty());
-        one(at("2026-12-20T12:00:00Z", 0.1, Some(true)), blocked);
+        assert!(at("2026-12-20T11:00:00Z", 0.1, Some(0)).is_empty());
+        assert!(at("2026-12-20T11:30:00Z", 0.1, Some(1)).is_empty());
+        one(at("2026-12-20T12:00:00Z", 0.1, Some(2)), blocked);
     }
 
     #[test]
@@ -872,6 +875,13 @@ mod tests {
             both.to_string(),
             "activity unavailable: locked; quota: timed out"
         );
+        // A long first problem does not push the second one out.
+        let long = Ok(Some("x".repeat(500)));
+        let both = antigravity_outcome(long, Err(err("timed out"))).unwrap_err();
+        let store = Store::open_in_memory().unwrap();
+        finish_source(&store, Source::Antigravity, Err(both));
+        let kept = &collect::problems(&store, &["antigravity"]).unwrap()[0].1;
+        assert!(kept.message.ends_with("; quota: timed out"), "{kept:?}");
         let e = antigravity_outcome(Err(err("no home")), Ok(())).unwrap_err();
         assert_eq!(e.to_string(), "activity: no home");
     }

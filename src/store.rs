@@ -140,9 +140,11 @@ pub struct JobRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refusals {
     pub count: i64,
+    /// When the last refused job should have started.
     pub last: Timestamp,
-    /// No job has started on a GitHub-hosted runner since the last refusal.
-    pub ongoing: bool,
+    /// Different runs with a refusal since a job last started on a
+    /// GitHub-hosted runner; 0 when jobs start normally again.
+    pub runs_since_start: i64,
 }
 
 /// A row that v0.2.0 may have got wrong. Either nothing is known about its
@@ -258,6 +260,14 @@ impl Store {
         Ok(matches!(row, Some((a, s)) if a == attempt && s == "completed"))
     }
 
+    pub fn run_is_known(&self, repo: &str, run_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE repo = ?1 AND run_id = ?2)",
+            params![repo, run_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn upsert_job(&self, j: &JobRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO jobs (job_id, run_attempt, repo, run_id, workflow, os, free, started_at,
@@ -310,27 +320,35 @@ impl Store {
 
     /// Jobs GitHub refused to start in `[start, end)`; `None` when there were none.
     pub fn refusals(&self, start: Date, end: Date) -> Result<Option<Refusals>> {
+        const REFUSED: &str = "started = 0 AND free = 0 AND conclusion = 'failure'
+             AND substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2";
+        let (start, end) = (time::day_key(start), time::day_key(end));
         let (count, last): (i64, Option<String>) = self.conn.query_row(
-            "SELECT COUNT(*), MAX(completed_at) FROM jobs
-             WHERE started = 0 AND free = 0 AND conclusion = 'failure'
-               AND substr(completed_at, 1, 10) >= ?1 AND substr(completed_at, 1, 10) < ?2",
-            params![time::day_key(start), time::day_key(end)],
+            &format!(
+                "SELECT COUNT(*), MAX(COALESCE(started_at, completed_at)) FROM jobs WHERE {REFUSED}"
+            ),
+            params![start, end],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let Some(last) = last else {
             return Ok(None);
         };
-        let ongoing: bool = self.conn.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM jobs
-                 WHERE free = 0 AND started_at > ?1
-                   AND (started = 1 OR (started IS NULL AND conclusion = 'success')))",
-            [&last],
+        // Start is compared with start: GitHub may give up on a job only after
+        // minutes, while others start.
+        let runs_since_start = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT run_id) FROM jobs
+                 WHERE {REFUSED} AND COALESCE(started_at, completed_at) > COALESCE((
+                     SELECT MAX(started_at) FROM jobs WHERE free = 0
+                       AND (started = 1 OR (started IS NULL AND conclusion = 'success'))), '')"
+            ),
+            params![start, end],
             |r| r.get(0),
         )?;
         Ok(Some(Refusals {
             count,
             last: time::parse_stored(&last).context("bad time in jobs table")?,
-            ongoing,
+            runs_since_start,
         }))
     }
 
@@ -442,18 +460,13 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Correct the reset time of a stored snapshot.
-    pub fn set_snapshot_reset(
-        &self,
-        source: &str,
-        window: &str,
-        observed_at: &str,
-        resets_at: &str,
-    ) -> Result<()> {
+    /// Move a stored snapshot to a later observation of the same value. Does
+    /// nothing when there already is a snapshot at that time.
+    pub fn move_snapshot(&self, source: &str, from: &str, to: &Snapshot) -> Result<()> {
         self.conn.execute(
-            "UPDATE limit_snapshots SET resets_at = ?4
+            "UPDATE OR IGNORE limit_snapshots SET observed_at = ?4, resets_at = ?5
              WHERE source = ?1 AND window = ?2 AND observed_at = ?3",
-            params![source, window, observed_at, resets_at],
+            params![source, to.window, from, to.observed_at, to.resets_at],
         )?;
         Ok(())
     }
@@ -893,29 +906,60 @@ mod tests {
 
         s.upsert_job(&refused(5, "2026-12-18T10:00:00Z")).unwrap();
         s.upsert_job(&refused(6, "2026-12-18T11:00:00Z")).unwrap();
-        let want = |ongoing| {
+        let want = |runs_since_start| {
             Some(Refusals {
                 count: 2,
                 last: "2026-12-18T11:00:00Z".parse().unwrap(),
-                ongoing,
+                runs_since_start,
             })
         };
-        assert_eq!(s.refusals(start, end).unwrap(), want(true));
+        assert_eq!(s.refusals(start, end).unwrap(), want(1));
         // A self-hosted job says nothing about GitHub's own runners.
         s.upsert_job(&JobRow {
             free: true,
             ..job(7, 1, "o/a", "2026-12-19", 0.0)
         })
         .unwrap();
-        assert_eq!(s.refusals(start, end).unwrap(), want(true));
+        assert_eq!(s.refusals(start, end).unwrap(), want(1));
         s.upsert_job(&job(8, 1, "o/b", "2026-12-19", 0.03)).unwrap();
-        assert_eq!(s.refusals(start, end).unwrap(), want(false));
+        assert_eq!(s.refusals(start, end).unwrap(), want(0));
+        // Refusals in different runs are counted from the last normal start.
+        for (id, run) in [(9, 91), (10, 91), (11, 92)] {
+            s.upsert_job(&JobRow {
+                run_id: run,
+                ..refused(id, "2026-12-20T09:00:00Z")
+            })
+            .unwrap();
+        }
+        let r = s.refusals(start, end).unwrap().unwrap();
+        assert_eq!((r.count, r.runs_since_start), (5, 2));
         // The next cycle starts clean.
         assert_eq!(s.refusals(end, d("2027-02-01")).unwrap(), None);
     }
 
     fn d(s: &str) -> Date {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_job_that_started_while_another_waited_in_vain_ends_the_block() {
+        let s = Store::open_in_memory().unwrap();
+        // GitHub gave up at 10:15 on a job from 10:00; at 10:05 one started.
+        s.upsert_job(&JobRow {
+            started: false,
+            started_at: Some("2026-12-18T10:00:00Z".into()),
+            completed_at: "2026-12-18T10:15:00Z".into(),
+            conclusion: Some("failure".into()),
+            ..job(1, 1, "o/a", "2026-12-18", 0.0)
+        })
+        .unwrap();
+        s.upsert_job(&JobRow {
+            started_at: Some("2026-12-18T10:05:00Z".into()),
+            ..job(2, 1, "o/a", "2026-12-18", 0.03)
+        })
+        .unwrap();
+        let r = s.refusals(d("2026-12-01"), d("2027-01-01")).unwrap();
+        assert_eq!(r.unwrap().runs_since_start, 0);
     }
 
     #[test]

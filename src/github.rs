@@ -55,11 +55,26 @@ pub struct Job {
     pub runner_id: Option<i64>,
     /// Empty or null when no runner picked the job up.
     pub runner_name: Option<String>,
+    pub runner_group_name: Option<String>,
     /// Only their number matters.
     pub steps: Option<Vec<IgnoredAny>>,
 }
 
+/// How GitHub names its own standard runners ("GitHub Actions 12") and their group.
+const GITHUB_RUNNER: &str = "GitHub Actions";
+
 impl Job {
+    /// The job ran on the user's own runner: neither the runner nor its group is
+    /// GitHub's. Its labels may not say so (`runs-on: my-box`). Without both
+    /// names nothing is claimed.
+    pub fn on_own_runner(&self) -> bool {
+        let foreign = |name: &Option<String>| {
+            name.as_deref()
+                .is_some_and(|n| !n.is_empty() && !n.starts_with(GITHUB_RUNNER))
+        };
+        foreign(&self.runner_name) && foreign(&self.runner_group_name)
+    }
+
     /// No runner ever picked the job up: GitHub refused to start it (for
     /// example because the included minutes are used up), or it was skipped or
     /// cancelled in the queue. Such a job still has a start and an end time.
@@ -84,6 +99,18 @@ pub struct RunsPage {
 pub struct JobsPage {
     pub jobs: Vec<Job>,
 }
+
+/// The API rate limit is used up: further requests are pointless.
+#[derive(Debug)]
+pub struct RateLimited(pub String);
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RateLimited {}
 
 /// What `collect` needs from GitHub; faked in tests.
 pub trait GithubApi {
@@ -211,7 +238,7 @@ impl Client {
                 header("x-ratelimit-remaining").as_deref(),
                 header("x-ratelimit-reset").as_deref(),
             ) {
-                bail!(msg);
+                return Err(RateLimited(msg).into());
             }
             match status {
                 401 => {

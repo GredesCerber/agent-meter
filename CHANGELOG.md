@@ -10,14 +10,15 @@ All notable changes to this project are documented here. The format is based on
 
 - GitHub Actions jobs that never got a runner now cost nothing. When a private account runs out of included minutes, GitHub creates jobs that end at once without a runner; each was billed as a full minute, so the estimate and the forecast were wrong exactly while the account was blocked. Jobs cancelled in the queue are covered too.
 - Jobs already stored by 0.2.0 or older are corrected: finished runs of the current cycle with billed, unsuccessful jobs are fetched once more (at most 100 runs per collect). If that request fails, new data is still stored and the run is tried again next time.
+- Jobs on your own runner are free also when their label does not say `self-hosted`.
 - An idle Codex 5-hour window (0% used) reports a reset time that moves with the clock; it no longer adds a database row on every collect.
 - An alert is no longer repeated when the reported reset time jitters across midnight UTC.
 
 ### Added
 
-- `status` says `BLOCKED` when GitHub is refusing to start jobs, until a later job starts normally. Meanwhile it exits with `3`, and `collect --notify` shows a toast.
+- `status` says `BLOCKED` when GitHub is refusing to start jobs (jobs without a runner in two different runs, or one when 80% of the budget is used), until a later job starts normally. Meanwhile it exits with `3`, and `collect --notify` shows a toast.
 - `status` shows the last collect problem of every source, so failures of the hidden scheduled task are visible. These problems do not change the exit code.
-- A warning, on stderr and in `status`, when a repository reaches the 1000 runs GitHub lists at most: older runs may be missing from the estimate.
+- A warning, on stderr and in `status`, when more runs appeared between two collects than the 1000 GitHub lists at most, so that some are missing from the estimate.
 - Limit snapshots older than 40 days (except the newest one of every window) and the read positions of log files deleted long ago are removed on `collect`.
 
 ### Compatibility

@@ -8,7 +8,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{self, Prices};
-use crate::github::{GithubApi, Job, RUNS_CAP, Run};
+use crate::github::{GithubApi, Job, RUNS_CAP, RateLimited, Run};
 use crate::store::{JobRow, RunRow, Store};
 use crate::time;
 use crate::tokens;
@@ -58,7 +58,7 @@ pub fn record_problem(
         Some(m) => {
             let problem = Problem {
                 at,
-                message: one_line(m, 200),
+                message: one_line(m, MESSAGE_LEN),
             };
             store.set_meta(&key, &serde_json::to_string(&problem)?)
         }
@@ -103,6 +103,11 @@ pub fn prune(store: &Store, now: Timestamp) -> Result<()> {
 /// A request takes about 2 s and the scheduled task may run for 15 minutes, so
 /// a long list is worked off over several collects.
 const MAX_RECHECKS: usize = 100;
+/// After this many failures in a row the rest waits for the next collect.
+const MAX_RECHECK_ERRORS: usize = 5;
+/// Length of one problem text, and of a stored message made of several.
+const PART_LEN: usize = 200;
+const MESSAGE_LEN: usize = 700;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -114,10 +119,14 @@ pub struct Summary {
     pub runs_rechecked: usize,
     /// Such runs whose request failed; they are tried again next time.
     pub rechecks_failed: usize,
+    /// Why the first of them failed.
+    pub recheck_error: Option<String>,
+    /// Failed rechecks since the last good one.
+    recheck_errors_in_a_row: usize,
     pub jobs_stored: usize,
     /// Private repos whose API calls failed: (repo, short error).
     pub failed: Vec<(String, String)>,
-    /// Private repos whose run list reached GitHub's cap.
+    /// Private repos with runs of this cycle that did not fit GitHub's cap.
     pub capped: Vec<String>,
 }
 
@@ -141,11 +150,13 @@ impl Summary {
         }
         if self.rechecks_failed > 0 {
             parts.push(format!(
-                "{} older run(s) could not be checked again, so the estimate may be too high",
-                self.rechecks_failed
+                "{} older run(s) could not be checked again, so the estimate may be too high; \
+                 first error: {}",
+                self.rechecks_failed,
+                self.recheck_error.as_deref().unwrap_or("unknown")
             ));
         }
-        (!parts.is_empty()).then(|| parts.join("; "))
+        (!parts.is_empty()).then(|| join_problems(&parts))
     }
 }
 
@@ -164,6 +175,13 @@ fn one_line(text: &str, max: usize) -> String {
     out
 }
 
+/// Several problems as one message, each cut on its own so that a long one
+/// cannot push out the others.
+pub fn join_problems(parts: &[String]) -> String {
+    let parts: Vec<String> = parts.iter().map(|p| one_line(p, PART_LEN)).collect();
+    parts.join("; ")
+}
+
 /// First line of an error chain, capped, for one-line reporting.
 fn short_error(e: &anyhow::Error) -> String {
     one_line(&format!("{e:#}"), 120)
@@ -176,7 +194,8 @@ pub fn job_row(repo: &str, run_name: Option<&str>, job: &Job, prices: &Prices) -
         return None;
     }
     let completed = job.completed_at?;
-    let runner = billing::classify(&job.labels);
+    let mut runner = billing::classify(&job.labels);
+    runner.free |= job.on_own_runner();
     let started = !job.never_started();
     let minutes = if started {
         billing::billable_minutes(job.started_at, job.completed_at)
@@ -247,6 +266,26 @@ pub fn collect(
     Ok(summary)
 }
 
+/// Whether runs of the cycle starting at `since` are missing. A full list is
+/// fine as long as its oldest run is known from an earlier collect: then
+/// nothing fell out in between. A gap stays for the rest of the cycle, so it is
+/// remembered. Call before the runs are stored.
+fn runs_are_missing(store: &Store, repo: &str, since: Date, runs: &[Run]) -> Result<bool> {
+    let key = format!("runs_gap:{repo}");
+    let cycle = time::day_key(since);
+    if store.get_meta(&key)?.as_deref() == Some(cycle.as_str()) {
+        return Ok(true);
+    }
+    let Some(oldest) = runs.iter().min_by_key(|r| r.id) else {
+        return Ok(false);
+    };
+    if runs.len() < RUNS_CAP || store.run_is_known(repo, oldest.id)? {
+        return Ok(false);
+    }
+    store.set_meta(&key, &cycle)?;
+    Ok(true)
+}
+
 /// Store what is new in a repository. Returns the finished runs whose stored
 /// jobs need another look.
 fn collect_repo(
@@ -258,7 +297,7 @@ fn collect_repo(
     summary: &mut Summary,
 ) -> Result<Vec<Run>> {
     let runs = api.runs(repo, since)?;
-    if runs.len() >= RUNS_CAP {
+    if runs_are_missing(store, repo, since, &runs)? {
         summary.capped.push(repo.to_string());
     }
     let mut doubtful = Vec::new();
@@ -285,7 +324,9 @@ fn recheck(
     prices: &Prices,
     summary: &mut Summary,
 ) -> Result<()> {
-    if summary.runs_rechecked + summary.rechecks_failed >= MAX_RECHECKS {
+    if summary.runs_rechecked + summary.rechecks_failed >= MAX_RECHECKS
+        || summary.recheck_errors_in_a_row >= MAX_RECHECK_ERRORS
+    {
         summary.runs_skipped += 1;
         return Ok(());
     }
@@ -294,11 +335,18 @@ fn recheck(
         Ok(jobs) => {
             store.commit()?;
             summary.runs_rechecked += 1;
+            summary.recheck_errors_in_a_row = 0;
             summary.jobs_stored += jobs;
         }
-        Err(_) => {
+        Err(e) => {
             store.rollback();
             summary.rechecks_failed += 1;
+            summary.recheck_errors_in_a_row = if e.is::<RateLimited>() {
+                MAX_RECHECK_ERRORS
+            } else {
+                summary.recheck_errors_in_a_row + 1
+            };
+            summary.recheck_error.get_or_insert_with(|| short_error(&e));
         }
     }
     Ok(())
@@ -342,6 +390,8 @@ mod tests {
         fail_repos: Vec<String>,
         /// Runs whose jobs request fails.
         fail_runs: Vec<i64>,
+        /// They fail because the API rate limit is used up.
+        rate_limited: bool,
         repos: Vec<Repo>,
         runs: Vec<Run>,
         jobs: Vec<Job>,
@@ -361,6 +411,9 @@ mod tests {
         fn jobs(&self, _: &str, run_id: i64) -> Result<Vec<Job>> {
             self.job_calls.set(self.job_calls.get() + 1);
             if self.fail_runs.contains(&run_id) {
+                if self.rate_limited {
+                    return Err(RateLimited("rate limit exceeded".into()).into());
+                }
                 anyhow::bail!("HTTP 500");
             }
             Ok(self.jobs.clone())
@@ -373,6 +426,7 @@ mod tests {
         Fake {
             fail_repos: vec![],
             fail_runs: vec![],
+            rate_limited: false,
             repos: vec![
                 Repo {
                     full_name: "o/private".into(),
@@ -538,10 +592,65 @@ mod tests {
         let s = collect(&api, &store, since, &Prices::default(), now()).unwrap();
         assert!(s.failed.is_empty(), "{:?}", s.failed);
         assert_eq!((s.runs_rechecked, s.rechecks_failed), (1, 1));
-        assert!(s.problem().unwrap().contains("1 older run"));
+        let problem = s.problem().unwrap();
+        assert!(problem.contains("1 older run"), "{problem}");
+        assert!(problem.contains("HTTP 500"), "{problem}");
         assert!(store.run_is_done("o/private", 603, 1).unwrap());
         assert!(store.run_has_doubtful_jobs("o/private", 601).unwrap());
         assert!(!store.run_has_doubtful_jobs("o/private", 602).unwrap());
+    }
+
+    #[test]
+    fn rechecks_stop_at_the_rate_limit_or_after_several_errors() {
+        for (rate_limited, calls) in [(true, 1), (false, MAX_RECHECK_ERRORS)] {
+            let store = Store::open_in_memory().unwrap();
+            let mut api = fake("completed");
+            let template = api.runs[0].clone();
+            api.runs.clear();
+            api.rate_limited = rate_limited;
+            for i in 0..20 {
+                api.runs.push(Run {
+                    id: 700 + i,
+                    ..template.clone()
+                });
+                let mut j = unstarted_jobs().remove(0);
+                j.id = 9000 + i;
+                store_as_v020(&store, &[j], 700 + i);
+                api.fail_runs.push(700 + i);
+            }
+            let since: Date = "2026-12-01".parse().unwrap();
+            let s = collect(&api, &store, since, &Prices::default(), now()).unwrap();
+            assert_eq!(api.job_calls.get() as usize, calls);
+            assert_eq!((s.rechecks_failed, s.runs_skipped), (calls, 20 - calls));
+            let why = if rate_limited {
+                "rate limit"
+            } else {
+                "HTTP 500"
+            };
+            assert!(s.problem().unwrap().contains(why));
+        }
+    }
+
+    #[test]
+    fn a_job_on_an_own_runner_without_the_self_hosted_label_is_free() {
+        let price = |name: &str, group: &str, label: &str| {
+            let mut j = unstarted_jobs().remove(3);
+            j.runner_name = Some(name.into());
+            j.runner_group_name = Some(group.into());
+            j.labels = vec![label.into()];
+            let r = job_row("o/r", None, &j, &Prices::default()).unwrap();
+            (r.free, r.started, r.cost_usd)
+        };
+        assert_eq!(price("my-box", "Default", "my-box"), (true, true, 0.0));
+        let paid = (false, true, 0.006);
+        assert_eq!(
+            price("GitHub Actions 7", "GitHub Actions", "ubuntu-latest"),
+            paid
+        );
+        // One of the two names is enough for GitHub's own runner.
+        assert_eq!(price("runner-7", "GitHub Actions", "ubuntu-latest"), paid);
+        assert_eq!(price("GitHub Actions 7", "", "ubuntu-latest"), paid);
+        assert_eq!(price("runner-7", "", "ubuntu-latest"), paid);
     }
 
     #[test]
@@ -551,8 +660,8 @@ mod tests {
         let template = api.runs[0].clone();
         api.jobs = vec![];
         let since: Date = "2026-12-01".parse().unwrap();
-        let mut run = |n: usize| {
-            api.runs = (0..n as i64)
+        let mut run = |ids: std::ops::Range<i64>| {
+            api.runs = ids
                 .map(|id| Run {
                     id,
                     ..template.clone()
@@ -560,15 +669,27 @@ mod tests {
                 .collect();
             collect(&api, &store, since, &Prices::default(), now()).unwrap()
         };
-        let s = run(RUNS_CAP - 1);
+        let s = run(0..RUNS_CAP as i64 - 1);
         assert_eq!((s.capped.len(), s.problem()), (0, None));
-        let s = run(RUNS_CAP);
+        // The cap is reached, but the oldest run listed was already stored:
+        // hourly collects have missed nothing.
+        let s = run(0..RUNS_CAP as i64);
+        assert_eq!((s.capped.len(), s.problem()), (0, None));
+        // Now everything between two collects does not fit.
+        let s = run(5000..5000 + RUNS_CAP as i64);
         assert_eq!(s.capped, vec!["o/private".to_string()]);
         assert_eq!(
             s.problem().unwrap(),
             "GitHub lists at most 1000 runs per repo; older runs of o/private may be missing, \
              so the estimate may be too low"
         );
+        // The gap stays for the rest of the cycle, and so does the warning.
+        let s = run(5001..5001 + RUNS_CAP as i64);
+        assert_eq!(s.capped, vec!["o/private".to_string()]);
+        let next: Date = "2027-01-01".parse().unwrap();
+        api.runs.truncate(1);
+        let s = collect(&api, &store, next, &Prices::default(), now()).unwrap();
+        assert_eq!(s.problem(), None);
     }
 
     #[test]
