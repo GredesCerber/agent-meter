@@ -1,9 +1,13 @@
 # Status
 
-Updated: 2026-12-23, Claude
+Updated: 2026-12-25, Claude
+
+**Closed on 2026-12-25:** the user does not use agent-meter. No further work is planned.
+- 0.2.1 is merged in `main` (a29a9d3, CI green) but not released: there is no `v0.2.1` tag, the latest release is v0.2.0.
+- The laptop still has 0.2.0 and its data in `~/.agent-meter`. The hourly scheduled task `agent-meter` is disabled, not removed; `Enable-ScheduledTask -TaskName agent-meter` turns it back on.
 
 ## Goal
-v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish and known limits (v0.2.0 went out on 2026-12-22).
+History (the project is closed, see above). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish and known limits (v0.2.0 went out on 2026-12-22).
 (The original v1 plan below is history; the narrowing decision of 2026-12-20 supersedes its report/tap parts.)
 
 ## Plan (approved 2026-12-19)
@@ -55,7 +59,7 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 
 
 ## In progress
-- Release v0.2.1 (user's "да", 2026-12-24); then reinstall it on the laptop. Old feature branches on origin are merged leftovers.
+Nothing. The release of v0.2.1 was cancelled when the project was closed. Old feature branches on origin are merged leftovers.
 
 ## Done recently
 - 2026-12-23 Merged PR #13 (squash 06aefef): unstarted GitHub jobs cost 0, `BLOCKED` with exit code and toast, pruning, collect problems in `status`, alert jitter, 1000-run warning.
@@ -119,10 +123,10 @@ v0.2.0 is released and installed (hourly scheduled task on the laptop). Scope si
 - 2026-12-23 - While GitHub refuses to start jobs, `status` exits with 3 and `collect --notify` shows a separate toast (user).
 
 ## Next steps
-1. GitHub estimator limits (re-runs of older runs).
+None (closed). If the project is reopened: decide on releasing 0.2.1 first, then the known limits above.
 
 ## Waiting for the user's "да"
-- Any further release / tag after 0.2.1.
+- Any release or tag, 0.2.1 included.
 - Changing GitHub token scopes, the scheduled task, or the agent setup (agent-config).
 
 ## Agreements with the user
