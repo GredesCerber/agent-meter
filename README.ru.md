@@ -3,6 +3,8 @@
 [![CI](https://github.com/GredesCerber/agent-meter/actions/workflows/ci.yml/badge.svg)](https://github.com/GredesCerber/agent-meter/actions/workflows/ci.yml)
 [English version](README.md)
 
+> **Проект больше не развивается** (закрыт 25 декабря 2026 года). Последний релиз: [0.2.0](https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0). Более поздние исправления есть только в `main`, в [журнале изменений](CHANGELOG.md) это 0.2.1 (unreleased). Эта страница описывает `main`: в 0.2.0 нет состояния `BLOCKED` и строк `Last collect problem`, job GitHub, которому не достался раннер, считается за целую минуту, а старые снимки лимитов не удаляются.
+
 **Узнайте о лимите до того, как упрётесь в него.**
 
 ![agent-meter status](docs/demo-status.svg)
@@ -15,7 +17,7 @@
 
 ## Установка
 
-Скачайте zip (Windows) или tar.gz (Linux) последней версии на [странице релизов](https://github.com/GredesCerber/agent-meter/releases) и положите `agent-meter` в `PATH`. Или соберите из исходников:
+Скачайте zip (Windows) или tar.gz (Linux) версии 0.2.0 на [странице релизов](https://github.com/GredesCerber/agent-meter/releases) и положите `agent-meter` в `PATH`. Или соберите `main` из исходников, с более поздними исправлениями:
 
 ```
 cargo install --git https://github.com/GredesCerber/agent-meter --locked
@@ -29,7 +31,7 @@ agent-meter status            # показать лимиты, прогнозы 
 agent-meter schedule install  # собирать данные и присылать оповещения автоматически (Windows)
 ```
 
-Windows-exe не подписан цифровой подписью, поэтому при первом запуске SmartScreen может показать предупреждение. Рядом с файлами каждого релиза лежат контрольные суммы SHA-256. План и ход работы описаны в [docs/STATUS.md](docs/STATUS.md).
+Windows-exe не подписан цифровой подписью, поэтому при первом запуске SmartScreen может показать предупреждение. Рядом с файлами каждого релиза лежат контрольные суммы SHA-256. Состояние и история проекта описаны в [docs/STATUS.md](docs/STATUS.md).
 
 ## Что отслеживается
 
@@ -38,7 +40,7 @@ Windows-exe не подписан цифровой подписью, поэто�
 | Claude Code | Живые лимиты: 5-часовая сессия, неделя и недели по отдельным моделям (например Fable), с оповещениями | Официальная команда `claude -p /usage` (локальная, без вызова модели) |
 | Codex | Живые 5-часовой и недельный лимиты, бесплатные сбросы лимита и срок их действия, с оповещениями | Официальный `codex app-server` (`account/rateLimits/read`); журналы сессий в `~/.codex/sessions` только как запасной вариант |
 | Google Antigravity | Квота (по каждому лимиту, с оповещениями) и активность по дням (разговоры, шаги агента) | Квота: официальная команда `agy usage --json` (Antigravity CLI 1.5.22 или новее, установлена и выполнен вход). Активность: `~/.gemini/antigravity/conversation_summaries.db`, открывается только на чтение; названия и пути не читаются |
-| GitHub Actions | Расход за платёжный цикл по репозиториям, в долларах и минутах Linux, и прогноз, когда закончится бесплатный бюджет | GitHub REST API (время job'ов или API биллинга с токеном «Plan: read») |
+| GitHub Actions | Расход за платёжный цикл по репозиториям, в долларах и минутах Linux, и прогноз, когда закончится бесплатный бюджет | GitHub REST API (время job'ов) |
 
 ## Как это работает
 

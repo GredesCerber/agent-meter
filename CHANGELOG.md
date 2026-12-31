@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.1] - 2026-12-24
+## [0.2.1] - unreleased
+
+Merged into `main` on 2026-12-24 but never released: the project was closed on 2026-12-25. To get these changes, build from source.
 
 ### Fixed
 
@@ -55,6 +57,6 @@ First public release.
 
 agent-meter is about live limits and early alerts. It keeps no usage history and has no report command; it spends no tokens.
 
-[0.2.1]: https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.1
+[0.2.1]: https://github.com/GredesCerber/agent-meter/compare/v0.2.0...main
 [0.2.0]: https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0
 [0.1.0]: https://github.com/GredesCerber/agent-meter/releases/tag/v0.1.0
