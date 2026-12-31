@@ -31,6 +31,8 @@ agent-meter status            # show limits, forecasts and the exit code
 agent-meter schedule install  # collect and alert automatically (Windows)
 ```
 
+The Windows exe needs the Visual C++ runtime, which many computers already have. If Windows says that `VCRUNTIME140.dll` was not found, install the X64 package from [Microsoft's page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
 The Windows exe is not code-signed, so SmartScreen may warn the first time you run it. Each release lists SHA-256 checksums next to the files. The state and history of the project are in [docs/STATUS.md](docs/STATUS.md).
 
 ## What it tracks
@@ -53,7 +55,7 @@ The Windows exe is not code-signed, so SmartScreen may warn the first time you r
 ```
 
 - **Local-first.** Everything stays on your machine: no server, no account, no telemetry. Private repository names never leave the laptop.
-- **One binary.** Written in Rust; nothing to install besides the exe (plus the CLIs you already use).
+- **One binary.** Written in Rust; nothing to install besides the exe (plus the CLIs you already use and, on Windows, the Visual C++ runtime).
 - **Honest numbers.** When a figure is an estimate it says so; when a source goes quiet it shows "last seen", never a fake zero.
 
 ## Why it costs nothing
