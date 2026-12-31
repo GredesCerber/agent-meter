@@ -3,6 +3,8 @@
 [![CI](https://github.com/GredesCerber/agent-meter/actions/workflows/ci.yml/badge.svg)](https://github.com/GredesCerber/agent-meter/actions/workflows/ci.yml)
 [Русская версия](README.ru.md)
 
+> **No longer developed** (closed on 2026-12-25). The last release is [0.2.0](https://github.com/GredesCerber/agent-meter/releases/tag/v0.2.0). Later fixes are only in `main`, listed in the [changelog](CHANGELOG.md) as 0.2.1 (unreleased). This page describes `main`: 0.2.0 has no `BLOCKED` state and no `Last collect problem` lines, bills a GitHub job that never got a runner as a full minute, and does not remove old limit snapshots.
+
 **Know before you hit the limit.**
 
 ![agent-meter status](docs/demo-status.svg)
@@ -15,7 +17,7 @@ It spends **zero tokens**. Every source is read from something that never calls 
 
 ## Install
 
-Download the zip (Windows) or tar.gz (Linux) for the latest version from the [Releases page](https://github.com/GredesCerber/agent-meter/releases) and put `agent-meter` on your `PATH`. Or build it from source:
+Download the zip (Windows) or tar.gz (Linux) of 0.2.0 from the [Releases page](https://github.com/GredesCerber/agent-meter/releases) and put `agent-meter` on your `PATH`. Or build `main` from source, with the later fixes:
 
 ```
 cargo install --git https://github.com/GredesCerber/agent-meter --locked
@@ -29,7 +31,9 @@ agent-meter status            # show limits, forecasts and the exit code
 agent-meter schedule install  # collect and alert automatically (Windows)
 ```
 
-The Windows exe is not code-signed, so SmartScreen may warn the first time you run it. Each release lists SHA-256 checksums next to the files. The plan and progress are in [docs/STATUS.md](docs/STATUS.md).
+The Windows exe needs the Visual C++ runtime, which many computers already have. If Windows says that `VCRUNTIME140.dll` was not found, install the X64 package from [Microsoft's page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+The Windows exe is not code-signed, so SmartScreen may warn the first time you run it. Each release lists SHA-256 checksums next to the files. The state and history of the project are in [docs/STATUS.md](docs/STATUS.md).
 
 ## What it tracks
 
@@ -38,7 +42,7 @@ The Windows exe is not code-signed, so SmartScreen may warn the first time you r
 | Claude Code | Live 5-hour session, weekly and per-model weekly (for example Fable) limits, with alerts | The official `claude -p /usage` command (local, no model call) |
 | Codex | Live 5-hour and weekly limits, free rate-limit resets and when they expire, with alerts | The official `codex app-server` (`account/rateLimits/read`); the session logs under `~/.codex/sessions` only as a fallback |
 | Google Antigravity | Quota (per limit bucket, with alerts) plus daily activity (conversations, agent steps) | Quota: the official `agy usage --json` (Antigravity CLI 1.5.22 or newer, installed and signed in). Activity: `~/.gemini/antigravity/conversation_summaries.db`, opened read-only; titles and paths are never read |
-| GitHub Actions | Cost this billing cycle per repository, in dollars and Linux-equivalent minutes, and a forecast of when the free budget runs out | GitHub REST API (job timings, or the billing API with a "Plan: read" token) |
+| GitHub Actions | Cost this billing cycle per repository, in dollars and Linux-equivalent minutes, and a forecast of when the free budget runs out | GitHub REST API (job timings) |
 
 ## How it works
 
@@ -51,7 +55,7 @@ The Windows exe is not code-signed, so SmartScreen may warn the first time you r
 ```
 
 - **Local-first.** Everything stays on your machine: no server, no account, no telemetry. Private repository names never leave the laptop.
-- **One binary.** Written in Rust; nothing to install besides the exe (plus the CLIs you already use).
+- **One binary.** Written in Rust; nothing to install besides the exe (plus the CLIs you already use and, on Windows, the Visual C++ runtime).
 - **Honest numbers.** When a figure is an estimate it says so; when a source goes quiet it shows "last seen", never a fake zero.
 
 ## Why it costs nothing

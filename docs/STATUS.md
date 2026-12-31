@@ -1,10 +1,11 @@
 # Status
 
-Updated: 2026-12-25, Claude
+Updated: 2026-12-31, Claude
 
 **Closed on 2026-12-25:** the user does not use agent-meter. No further work is planned.
 - 0.2.1 is merged in `main` (a29a9d3, CI green) but not released: there is no `v0.2.1` tag, the latest release is v0.2.0.
 - The laptop still has 0.2.0 and its data in `~/.agent-meter`. The hourly scheduled task `agent-meter` is disabled, not removed; `Enable-ScheduledTask -TaskName agent-meter` turns it back on.
+- Documentation only, in a draft PR (2026-12-31): the READMEs say that the project is closed and that 0.2.0 is the last release, the changelog marks 0.2.1 as unreleased (#15), and the Visual C++ runtime that the Windows exe needs is named (#16). No code or build change. If there is ever another release, link the C runtime in first (`target-feature=+crt-static` for `x86_64-pc-windows-msvc`, as in blotfolk).
 
 ## Goal
 History (the project is closed, see above). Scope since 2026-12-20: live limits + early alerts with zero tokens spent (Claude Code via `claude -p /usage`, Codex via app-server, Antigravity via `agy usage --json`, GitHub Actions run-out forecast). Until 2026-12-25 the user wants as much portfolio value as possible: polish and known limits (v0.2.0 went out on 2026-12-22).
